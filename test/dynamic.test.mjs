@@ -767,7 +767,7 @@ test('按键表：回放引擎（runtime.js）和后台（background.js）两份
   const bgSrc = readFileSync(join(root, 'background.js'), 'utf8');
   // 取出对象字面量，在空环境里求值成对象再比，不比源码文本（换行、引号写法不同不算不一样）
   const take = (src, name) => {
-    const m = src.match(new RegExp(`const ${name} = (\\{[\\s\\S]*?\\});\\n`));
+    const m = src.match(new RegExp(`const ${name} = (\\{[\\s\\S]*?\\});\\r?\\n`));
     assert.ok(m, `${name} 没找到`);
     return vm.runInNewContext(`(${m[1]})`);
   };
