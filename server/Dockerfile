@@ -11,8 +11,9 @@ COPY package.json index.js backup.js healthcheck.js ./
 COPY lib ./lib
 COPY public ./public
 
+# COPY 会照搬源文件的权限：NAS 上解压出来的常是只有属主能读，运行用户 node 就读不了代码，这里统一成人人可读、只有 root 能写。
 # 数据目录只给运行用户（node，uid 1000）：库里有 Key 全文和未脱敏的买家数据
-RUN mkdir -p /data && chown node:node /data && chmod 700 /data
+RUN chmod -R a+rX,go-w /app && mkdir -p /data && chown node:node /data && chmod 700 /data
 USER node
 VOLUME ["/data"]
 EXPOSE 17330
