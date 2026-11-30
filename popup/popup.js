@@ -280,7 +280,9 @@ const tlSel = new Set();
 let tlAnchor = null; // Shift 连选的起点
 let tlShown = [];    // 当前列表里显示的事件 id，按顺序（含展开的原始操作）
 const tlOpen = new Set(); // 展开了原始操作的语义步骤 id
-let tlTailId = null; // 上次画出来的最后一个顶层事件：录制中新来了一条，只给那一行加 is-new 闪一下
+// 录制中新录进来的一行闪一下：按事件 id 认「新的」（切换显示请求、删掉末行、轮询重画都不算新）
+const tlSeen = new Set();
+let tlSeenRec = null; // tlSeen 记的是哪条录制的
 
 const sortedEvents = () => [...data.events].sort((a, b) => a.ts - b.ts);
 // 语义步骤（设置日期、选择选项、双击等）的成员：原始操作挂在它下面，不单独占一行。
@@ -314,10 +316,18 @@ function renderTimeline() {
   }
   for (const id of tlOpen) if (!g.children.has(id)) tlOpen.delete(id);
   tlShown = rows.map((r) => r.e.id);
-  // 新录进来的那一行：最后一个顶层事件换了（第一次打开弹窗不算），而且在录制中
-  const tail = list.length ? list[list.length - 1].id : null;
-  const freshId = data.state.recording && tlTailId !== null && tail !== tlTailId ? tail : null;
-  tlTailId = tail;
+  // 新录进来的：这条录制里之前没见过的事件。刚打开弹窗、换了一条录制时，已有的都算见过
+  let freshId = null;
+  if (tlSeenRec !== data.state.id) {
+    tlSeen.clear();
+    evs.forEach((e) => tlSeen.add(e.id));
+    tlSeenRec = data.state.id;
+  } else {
+    const fresh = evs.filter((e) => !tlSeen.has(e.id));
+    fresh.forEach((e) => tlSeen.add(e.id));
+    const shownIds = new Set(rows.map((r) => r.e.id));
+    if (data.state.recording) freshId = (fresh.filter((e) => shownIds.has(e.id)).pop() || {}).id || null;
+  }
   $('#emptyTip').hidden = evs.length > 0;
   const pick = () => (tlEditing ? '<span class="pick"></span>' : '');
   const del = (e) => (tlEditing ? '' : `<button class="del" data-id="${esc(e.id)}" title="删除">×</button>`);

@@ -129,8 +129,10 @@ function createApi({ store, version, now, log, limits = {} }) {
     if (!gz || !key) return badEnvelope();
 
     // ---- 认证后：错误也封进信封 ----
+    // 回应的 AAD = 路径 + 换行 + 这次请求的 iv：回应绑定到这一个请求，旧回应换到别的请求上解不开
     const resKey = keyOf(key.key, 'res');
-    const reply = async (status, obj) => sendJson(res, status, await seal(resKey, obj, path));
+    const resAad = `${path}\n${parsed.iv.toString('base64')}`;
+    const reply = async (status, obj) => sendJson(res, status, await seal(resKey, obj, resAad));
     const fail = (status, code, message) => reply(status, { ok: false, error: code, message });
     if (key.revoked_at != null) return fail(401, 'revoked', '这个 Key 已经停用，请找管理员要新的');
     if (replayed(key.kid, parsed.iv.toString('hex'))) return fail(409, 'replay', '这个请求已经收到过了（重放）');

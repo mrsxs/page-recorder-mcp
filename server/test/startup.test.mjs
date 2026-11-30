@@ -9,7 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import https from 'node:https';
-import { startCenter, login, personWithKey, sealReq, openRes, rawRequest, PASSWORD } from './helpers.mjs';
+import { startCenter, login, personWithKey, sealReq, openRes, resAad, rawRequest, PASSWORD } from './helpers.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const index = path.join(root, 'index.js');
@@ -112,7 +112,7 @@ test('停机：不再接新请求，等进行中的请求处理完再关库（�
     resume();
     const r = await pending;
     assert.equal(r.status, 200);
-    assert.equal(openRes(p.key, r.json, '/api/v1/ping').person, '停机');
+    assert.equal(openRes(p.key, r.json, resAad('/api/v1/ping', body)).person, '停机');
     await closing;
     assert.equal(closed, true);
   } finally {
@@ -166,8 +166,9 @@ test('HTTPS：TLS_CERT、TLS_KEY 只设一个不启动；都设了用 HTTPS，�
       c.cookie = r.headers['set-cookie'][0].split(';')[0];
       const person = await call('POST', '/admin/api/persons', JSON.stringify({ name: 'TLS' }), { 'x-pr-admin': '1', cookie: c.cookie });
       const k = await call('POST', `/admin/api/persons/${person.json.person.id}/keys`, '{}', { 'x-pr-admin': '1', cookie: c.cookie });
-      const ping = await call('POST', '/api/v1/ping', JSON.stringify(sealReq(k.json.key, '/api/v1/ping', { ts: Date.now() })));
-      assert.equal(openRes(k.json.key, ping.json, '/api/v1/ping').person, 'TLS');
+      const pingBox = sealReq(k.json.key, '/api/v1/ping', { ts: Date.now() });
+      const ping = await call('POST', '/api/v1/ping', JSON.stringify(pingBox));
+      assert.equal(openRes(k.json.key, ping.json, resAad('/api/v1/ping', pingBox)).person, 'TLS');
       // 中心就跑在这个进程里，不能用 spawnSync（会把自己卡住，健康检查连不上）
       const hc = spawn(process.execPath, [path.join(root, 'healthcheck.js')], { env: env({ PORT: String(c.port), TLS_CERT: cert, TLS_KEY: key }), stdio: 'ignore' });
       assert.equal(await new Promise((resolve) => hc.on('exit', resolve)), 0);

@@ -58,6 +58,8 @@ export function openRes(fullKey, box, aad, use = 'res') {
   return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()])).toString('utf8'));
 }
 const isBox = (j) => !!j && j.v === 1 && typeof j.iv === 'string' && typeof j.data === 'string';
+// 回应的 AAD：路径 + 换行 + 这次请求信封的 iv（base64，和请求里写的一样）
+export const resAad = (p, reqBox) => `${p}\n${(typeof reqBox === 'string' ? JSON.parse(reqBox) : reqBox).iv}`;
 
 export async function post(base, p, body, headers = {}) {
   const res = await fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
@@ -75,7 +77,7 @@ export async function send(c, p, fullKey, msg = {}) {
   const box = sealReq(fullKey, p, body);
   const r = await post(c.base, p, JSON.stringify(box));
   r.box = box;
-  if (isBox(r.json)) r.msg = openRes(fullKey, r.json, p);
+  if (isBox(r.json)) r.msg = openRes(fullKey, r.json, resAad(p, box));
   return r;
 }
 export const ingest = (c, key, records) => send(c, '/api/v1/ingest', key, { records });

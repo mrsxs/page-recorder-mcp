@@ -223,7 +223,7 @@ test('上报（扩展）：关掉上报清掉还没交给桥接的；设成不�
 
 test('上报（扩展）：脚本存进脚本库后要报的先记下来，后台重启后接着报；API Key 只交给本机的桥接', async () => {
   const lib = { ...item('k1'), savedAt: 1 };
-  const { bg, store } = loadBackground({ reportCfg: { enabled: true, stores: {} }, rqScriptDue: { k1: Date.now() - 1 }, 'lib:k1': lib, libIndex: [{ id: 'k1', name: '脚本 k1', savedAt: 1 }] });
+  const { bg, store, socket } = loadBackground({ reportCfg: { enabled: true, stores: {} }, rqScriptDue: { k1: Date.now() - 1 }, 'lib:k1': lib, libIndex: [{ id: 'k1', name: '脚本 k1', savedAt: 1 }] });
   await bg.load();
   await bg.reportScriptsPending();
   await settle();
@@ -235,7 +235,13 @@ test('上报（扩展）：脚本存进脚本库后要报的先记下来，后�
   assert.deepEqual(store.get('rqScriptDue'), {}, '报过就从待报里去掉');
 
   const c = await bg.load();
+  c.settings.bridgeEnabled = true;
   c.settings.bridgeUrl = 'ws://192.168.1.5:17321/ext';
+  bg.bridgeConnect();
+  if (socket()) socket().url = 'ws://192.168.1.5:17321/ext'; // 真在用的连接是别的电脑
+  await assert.rejects(bg.handle({ type: 'reportBridge', op: 'config', key: 'prk_x' }, {}), /不是本机/);
+  // 设置里刚改成本机、连接还是旧的远端：按连接算，照样不发
+  c.settings.bridgeUrl = 'ws://127.0.0.1:17321/ext';
   await assert.rejects(bg.handle({ type: 'reportBridge', op: 'config', key: 'prk_x' }, {}), /不是本机/);
 });
 

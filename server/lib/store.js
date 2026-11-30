@@ -88,7 +88,8 @@ const pauseTurn = () => new Promise((resolve) => setImmediate(resolve));
 // 不到 3 个字的 trigram 用不上，退回对索引里存的文字做 LIKE（慢，要扫全表）。
 // 返回的是对 record_fts 的 WHERE 条件
 function keywordClause(q) {
-  const terms = [...new Set(String(q || '').trim().split(/\s+/).filter(Boolean))].slice(0, 10);
+  // NUL 会让 FTS5 的词法解析截断、引号不闭合（报语法错）：去掉
+  const terms = [...new Set(String(q || '').replace(/\u0000/g, '').trim().split(/\s+/).filter(Boolean))].slice(0, 10);
   if (!terms.length) return null;
   const conds = [];
   const args = [];
@@ -379,11 +380,10 @@ function openStore(file, { now = Date.now } = {}) {
         await pause();
       }
     }
-    if (removed.run + removed.script + removed.requests) {
-      for (let i = 0; i < 200 && !shouldStop() && st.freePages.get().freelist_count > 0; i++) {
-        db.exec('PRAGMA incremental_vacuum(1000)');
-        await pause();
-      }
+    // 不管这一轮删没删：上一轮没还完的空闲页接着还给磁盘（一次删了很多 GB 时要分好几轮）
+    for (let i = 0; i < 200 && !shouldStop() && st.freePages.get().freelist_count > 0; i++) {
+      db.exec('PRAGMA incremental_vacuum(1000)');
+      await pause();
     }
     return removed;
   }

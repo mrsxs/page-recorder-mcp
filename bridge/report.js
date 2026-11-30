@@ -32,17 +32,20 @@ function seal(apiKey, obj, p) {
   const data = Buffer.concat([c.update(zlib.gzipSync(JSON.stringify(obj))), c.final(), c.getAuthTag()]);
   return { v: 1, kid: KEY_RE.exec(apiKey)[1], iv: iv.toString('base64'), data: data.toString('base64') };
 }
-// 中心的回应（含认证过的错误回应）：Key 不对、被改过、不是中心发的、不是这个接口的都解不开，返回 null
-function open(apiKey, box, p) {
+// 中心的回应（含认证过的错误回应）：Key 不对、被改过、不是中心发的、不是这个接口、不是回给这次请求的都解不开，返回 null。
+// aad = 路径 + "\n" + 这次请求信封的 iv（server/PROTOCOL.md「信封」）
+const resAad = (p, reqBox) => `${p}\n${reqBox.iv}`;
+function open(apiKey, box, aad) {
   try {
     if (!box || box.v !== 1 || typeof box.iv !== 'string' || typeof box.data !== 'string') return null;
     const iv = Buffer.from(box.iv, 'base64');
     const raw = Buffer.from(box.data, 'base64');
     if (iv.length !== 12 || raw.length < 17) return null;
     const d = crypto.createDecipheriv('aes-256-gcm', keyOf(apiKey, 'res'), iv);
-    d.setAAD(Buffer.from(p, 'utf8'));
+    d.setAAD(Buffer.from(aad, 'utf8'));
     d.setAuthTag(raw.subarray(raw.length - 16));
-    return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()])).toString('utf8'));
+    // 解压上限：回应本来就小，中心出了问题发来高压缩比的东西也撑不爆桥接
+    return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]), { maxOutputLength: 16 * 1024 * 1024 }).toString('utf8'));
   } catch (e) { return null; }
 }
 
@@ -119,16 +122,23 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     try { return fs.readdirSync(outbox).filter((f) => f.endsWith('.json')).sort(); } catch (e) { return []; }
   };
   const sizeOf = (f) => { try { return fs.statSync(path.join(outbox, f)).size; } catch (e) { return 0; } };
+  // 发件箱总量（待发的 + bad/、oversize/、held-*/ 里放着的）超过上限：先丢 bad/、oversize/ 里最早的（中心不收的），再丢待发里最早的。
+  // held-*（换 Key 前别人名下的）不丢
   function trim() {
-    const list = files();
-    let total = list.reduce((n, f) => n + sizeOf(f), 0);
+    const sub = (d) => { try { return fs.readdirSync(path.join(outbox, d)).filter((f) => f.endsWith('.json')).sort().map((f) => path.join(d, f)); } catch (e) { return []; } };
+    let dirs = [];
+    try { dirs = fs.readdirSync(outbox, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); } catch (e) { /* 还没有 */ }
+    const parkedList = dirs.flatMap(sub);
+    const order = [...parkedList.filter((f) => !f.startsWith('held-')), ...files()];
+    let total = [...parkedList, ...files()].reduce((n, f) => n + sizeOf(f), 0);
     let dropped = 0;
-    for (const f of list) {
+    for (const f of order) {
       if (total <= maxBytes) break;
       total -= sizeOf(f);
       try { fs.unlinkSync(path.join(outbox, f)); dropped++; } catch (e) { /* 别的进程刚发走 */ }
     }
-    if (dropped) log(`上报发件箱超过 ${Math.round(maxBytes / 1048576)} MB，丢掉最早的 ${dropped} 条（中心一直连不上？）`);
+    if (dropped) log(`上报发件箱超过 ${Math.round(maxBytes / 1048576)} MB，丢掉最早的 ${dropped} 条（中心一直连不上、或者有很多中心不收的？）`);
+    if (total > maxBytes) log(`上报发件箱里换 Key 前别人名下的记录（held-*）占了 ${Math.round(total / 1048576)} MB，超过上限 ${Math.round(maxBytes / 1048576)} MB；换回那个 Key 发掉，或者手动清理`);
   }
 
   // 扩展交来的记录：补上电脑名、桥接版本，落盘后尽快发
@@ -192,10 +202,15 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
   const unlock = () => { try { if (fs.readFileSync(lockFile, 'utf8') === String(process.pid)) fs.unlinkSync(lockFile); } catch (e) { /* 已经没了 */ } };
 
   // 挪到发件箱下的子目录里留着（不发也不删）
+  // 挪不动（权限、占用）时抛错：发送循环拿它退避，不能当成挪走了接着处理同一批
   function park(f, sub) {
     const aside = path.join(outbox, sub);
     fs.mkdirSync(aside, { recursive: true, mode: 0o700 });
-    try { fs.renameSync(path.join(outbox, f), path.join(aside, f)); } catch (e) { /* 别的进程刚处理了 */ }
+    try { fs.renameSync(path.join(outbox, f), path.join(aside, f)); } catch (e) { if (e.code !== 'ENOENT') throw new Error(`发件箱里的文件挪不动（${e.code || e.message}）：${f}`); }
+  }
+  // 发完删掉；文件已经没了（别的进程处理了、trim 删了）也算
+  function drop(f) {
+    try { fs.unlinkSync(path.join(outbox, f)); } catch (e) { if (e.code !== 'ENOENT') throw new Error(`发件箱里的文件删不掉（${e.code || e.message}）：${f}`); }
   }
 
   // 中心说 Key 不对：停发，等改配置；网络问题、中心忙：退避重试
@@ -213,9 +228,12 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
   }
   // 中心核对过 Key 才报的错，回应装在信封里（能用 Key 解开）：照它说的停发、搁置。
   // 解不开的错误回应可能不是中心回的（局域网里谁都能伪造一个 400、401、413）：只退避重试，不停发、不搁置
-  function errorOf(res, key, p) {
+  const SEALED_CODES = { 401: ['revoked'], 409: ['replay'], 413: ['too_large'], 422: ['bad_request', 'stale'], 429: ['busy'] };
+  function errorOf(res, key, aad) {
     const said = (x) => (x && typeof x.message === 'string' ? x.message.slice(0, 200) : '');
-    const sealed = open(key, res.body, p);
+    let sealed = open(key, res.body, aad);
+    // 解得开，但错误代码和状态码对不上（比如 401 里写的不是 revoked）：不按它停发、搁置
+    if (sealed && (sealed.ok !== false || !(SEALED_CODES[res.status] || []).includes(sealed.error))) sealed = null;
     if (sealed) {
       if (res.status === 401) return { permanent: true, error: new Error(sealed.error === 'revoked' ? 'API Key 已被中心停用，请找管理员要新的' : `中心不认这个 API Key${said(sealed) ? '：' + said(sealed) : ''}`) };
       if (res.status === 413) return { tooLarge: true, sure: true, error: new Error('一次发的太多，中心不收') };
@@ -230,29 +248,35 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     return { error: new Error(`中心返回 ${res.status}${said(res.body) ? '：' + said(res.body) : ''}`) };
   }
 
-  async function call(p, body, timeoutMs = 60000) {
-    const c = loadConfig();
+  // c：这一轮用的配置快照（地址、Key），发送途中改了配置也不会拿新 Key 发旧一轮的东西
+  async function call(p, body, timeoutMs = 60000, c = snapshot()) {
     if (!c.key) throw Object.assign(new Error('还没填 API Key'), { permanent: true });
-    const text = JSON.stringify(seal(c.key, { ...body, ts: Date.now() }, p)); // ts：中心按它拒收太旧的请求（防重放）
+    const box = seal(c.key, { ...body, ts: Date.now() }, p); // ts：中心按它拒收太旧的请求（防重放）
+    const text = JSON.stringify(box);
     if (text.length > MAX_BODY) throw Object.assign(new Error('一次发的太多，超过中心能收的大小'), { tooLarge: true, sure: true });
     const res = await postJson(c.url, p, text, timeoutMs);
-    if (res.status !== 200) { const x = errorOf(res, c.key, p); throw Object.assign(x.error, { permanent: x.permanent, tooLarge: x.tooLarge, sure: x.sure, badBatch: x.badBatch }); }
-    const msg = open(c.key, res.body, p);
-    if (!msg || !msg.ok) throw new Error('中心的回应解不开（地址填的可能不是中心）');
+    const aad = resAad(p, box);
+    if (res.status !== 200) { const x = errorOf(res, c.key, aad); throw Object.assign(x.error, { permanent: x.permanent, tooLarge: x.tooLarge, sure: x.sure, badBatch: x.badBatch }); }
+    const msg = open(c.key, res.body, aad);
+    if (!msg || msg.ok !== true) throw new Error('中心的回应解不开（地址填的可能不是中心）');
     return msg;
   }
+  const snapshot = () => { const c = loadConfig(); return { url: c.url, key: c.key }; };
 
   async function flush() {
     if (flushing) { again = true; return flushing; }
     again = false;
     flushing = (async () => {
       const c = loadConfig();
+      const snap = snapshot();
       const gen = cfgGen;
       if (!c.key || state.blocked || !files().length) return;
       if (state.nextAt > Date.now()) { schedule(0); return; } // 还在退避：到点再发
       if (!lock()) return;
       try {
         for (;;) {
+          if (gen !== cfgGen) { again = true; break; } // 配置改了：这一轮到此为止，按新配置重新排
+          if (stopped || state.blocked) break;
           const list = files();
           if (!list.length) break;
           const batch = [];
@@ -270,7 +294,7 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
           try { fs.utimesSync(lockFile, new Date(), new Date()); } catch (e) { /* 锁被当成过期删了：这批照发，中心按 id 去重 */ } // 还在发，锁不算过期
           let msg;
           try {
-            msg = await call('/api/v1/ingest', { records: batch.map((x) => x.rec) }, 120000);
+            msg = await call('/api/v1/ingest', { records: batch.map((x) => x.rec) }, 120000, snap);
           } catch (e) {
             // 中心嫌一次太多：下一批按条数、大小都减半（一条一条也嫌大的下面丢掉）
             // 拆小再发对谁回的 413 都安全；单条确定太大（自己算出来的、或者中心认证过的回应）才放到一边，不删
@@ -293,8 +317,8 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
           let removed = 0;
           for (const x of batch) {
             if (!done.has(x.rec.id)) continue;
-            removed++; // 文件已经不在了（发件箱满了被 trim 删掉）也算发完
-            try { fs.unlinkSync(path.join(outbox, x.f)); } catch (e) { /* ignore */ }
+            drop(x.f); // 删不掉（不是已经没了）就抛错，下面退避，不当成发完
+            removed++;
           }
           // 中心回的 id 一条都对不上：别死循环重发同一批
           if (!removed) return failed(new Error('中心的回应里没有这批记录的编号'), false, gen);
@@ -306,7 +330,7 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
           batchBytes = BATCH_BYTES;
           batchCount = BATCH_COUNT;
         }
-        if (Date.now() - (c.platformsAt || 0) > PLATFORMS_TTL) await refreshPlatforms().catch(() => {});
+        if (gen === cfgGen && Date.now() - (c.platformsAt || 0) > PLATFORMS_TTL) await refreshPlatforms().catch(() => {});
       } catch (e) {
         failed(e, false, gen);
       } finally {
@@ -320,19 +344,22 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
   }
 
   async function refreshPlatforms() {
+    const gen = cfgGen;
     const msg = await call('/api/v1/config', {}, 15000);
-    if (!Array.isArray(msg.platforms)) return;
+    if (gen !== cfgGen || !Array.isArray(msg.platforms)) return; // 等回应期间换了中心或 Key：不把旧中心的规则写进新配置
     const c = loadConfig();
     c.platforms = msg.platforms.filter((p) => p && typeof p.id === 'string' && Array.isArray(p.hosts)).slice(0, 200)
-      .map((p) => ({ id: p.id.slice(0, 40), name: String(p.name || p.id).slice(0, 40), hosts: p.hosts.map(String).filter(Boolean).slice(0, 50) }));
+      .map((p) => ({ id: p.id.slice(0, 40), name: String(p.name || p.id).slice(0, 64), hosts: p.hosts.map(String).filter(Boolean).slice(0, 100) }));
     c.platformsAt = Date.now();
     saveConfig();
   }
 
   // 试一下中心认不认这个 Key：认就记下是谁，顺手拿平台规则
   async function test() {
+    const gen = cfgGen;
     try {
       const msg = await call('/api/v1/ping', {}, 15000);
+      if (gen !== cfgGen) return { ok: false, error: '测试期间改了配置，这次结果作废' };
       const c = loadConfig();
       c.person = String(msg.person || '').slice(0, 60);
       saveConfig();
@@ -344,8 +371,10 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
       schedule(0, true);
       return { ok: true, person: c.person };
     } catch (e) {
-      state.lastError = e.message;
-      if (e.permanent) state.blocked = e.message;
+      if (gen === cfgGen) {
+        state.lastError = e.message;
+        if (e.permanent) state.blocked = e.message;
+      }
       return { ok: false, error: e.message };
     }
   }
@@ -385,7 +414,10 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     if (oldKid && list.length) {
       const held = path.join(outbox, 'held-' + oldKid);
       fs.mkdirSync(held, { recursive: true, mode: 0o700 });
-      for (const f of list) { try { fs.renameSync(path.join(outbox, f), path.join(held, f)); } catch (e) { /* 刚发走 */ } }
+      // 挪不动的（权限、占用）：不换 Key，免得它们用新 Key 发出去、算到别人头上
+      const stuck = [];
+      for (const f of list) { try { fs.renameSync(path.join(outbox, f), path.join(held, f)); } catch (e) { if (e.code !== 'ENOENT') stuck.push(f); } }
+      if (stuck.length) throw new Error(`换 Key 前要把旧 Key 名下没发的 ${stuck.length} 条挪到 ${held}，有挪不动的（文件被占用或没权限），这次没换 Key，请稍后再试`);
       log(`换了 API Key：旧 Key（${oldKid}）名下还有 ${list.length} 条没发出，先放在 ${held}，换回那个 Key 时接着发`);
     }
     const back = newKid && path.join(outbox, 'held-' + newKid);

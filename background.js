@@ -172,7 +172,7 @@ async function syncLibrary(c) {
   c.libIndex = [entry, ...c.libIndex.filter((x) => x.id !== item.id)];
   await chrome.storage.local.set({ ['lib:' + item.id]: item, libIndex: c.libIndex, state: c.state });
   bridgeNotify('libraryChanged');
-  reportScriptSoon(item.id);
+  await reportScriptSoon(item.id).catch((e) => console.warn('[上报] 记不下这条脚本：', e)); // 待报先落盘，后台被杀也能接着报
 }
 function libEntryOf(item) {
   const cnt = counts({ events: item.events });
@@ -562,7 +562,8 @@ async function stop(c) {
     setBadge(false);
     if (tabId != null) notifyTab(tabId, c, false);
     await syncLibrary(c); // 停止后自动存入脚本库
-    reportRequests({ state: { ...c.state }, events: c.events.slice(), aiDocs: c.aiDocs }).catch((e) => console.warn('[上报] 记不下这次录制的请求：', e));
+    // 等原始请求写进上报队列再返回：停止后扩展更新、浏览器关掉也不丢（快照：停止后马上清空、重新录制也不影响）
+    await reportRequests({ state: { ...c.state }, events: c.events.slice(), aiDocs: c.aiDocs }).catch((e) => console.warn('[上报] 记不下这次录制的请求：', e));
   })().finally(() => { if (stopInFlight?.gen === gen) stopInFlight = null; });
   stopInFlight = { gen, promise };
   return promise;
@@ -2501,7 +2502,7 @@ async function reportRequests(c) {
 let rqTimer = null;
 let rqFlushing = null;
 let rqRetry = 0; // 交给桥接失败后的重试间隔
-let rqNoSupport = null; // 这个连接上的桥接太旧、不支持上报：重连前不再问
+let rqNoSupport = null; // { sock, until }：这个连接上的桥接没回应（多半太旧，不支持上报）：这段时间里不再问
 function reportFlushSoon(ms = 1500) {
   clearTimeout(rqTimer);
   rqTimer = setTimeout(() => { rqTimer = null; reportFlush().catch((e) => console.warn('[上报] 交给桥接失败：', e)); }, ms);
@@ -2510,7 +2511,7 @@ function reportFlushSoon(ms = 1500) {
 async function reportFlush() {
   if (rqFlushing) return rqFlushing;
   rqFlushing = (async () => {
-    while (bridgeConnected() && rqNoSupport !== ws) {
+    while (bridgeConnected() && !(rqNoSupport && rqNoSupport.sock === ws && Date.now() < rqNoSupport.until)) {
       const idx = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
       if (!idx.length) { reportPushError = ''; return; }
       const pick = [];
@@ -2522,7 +2523,9 @@ async function reportFlush() {
       }
       const keys = pick.map((x) => 'rq:' + x.id);
       const d = await chrome.storage.local.get(keys);
-      const records = keys.map((k) => d[k]).filter(Boolean);
+      // 交出去之前再查一次：记下这些之后用户关了上报、或者把脚本设成了不上报，就不发了
+      const cfg = await reportCfg();
+      const records = cfg.enabled ? keys.map((k) => d[k]).filter((r) => r && !(r.script && isOff(cfg, r.script.id))) : [];
       if (records.length) {
         try {
           await bridgeRequest('reportPush', { records }, 60000);
@@ -2530,7 +2533,7 @@ async function reportFlush() {
           rqRetry = 0;
         } catch (e) {
           if (/没有回应/.test(e.message)) {
-            rqNoSupport = ws;
+            rqNoSupport = { sock: ws, until: Date.now() + 10 * 60000 }; // 也可能只是桥接忙：10 分钟后再试
             reportPushError = '桥接没有回应：版本太旧，不支持数据上报（重启 AI 工具让桥接升级）';
           } else {
             reportPushError = e.message;
@@ -2556,7 +2559,7 @@ async function reportBridge(op, msg) {
   // API Key 只交给本机的桥接：设置里的桥接地址改成了别的电脑，WebSocket 是明文的
   if (op === 'config' && msg.key) {
     let host = '';
-    try { host = new URL(cache.settings.bridgeUrl).hostname; } catch (e) { /* 下面报错 */ }
+    try { host = new URL(ws ? ws.url : cache.settings.bridgeUrl).hostname; } catch (e) { /* 下面报错 */ } // 按现在真在用的连接判断，不按设置里刚改的地址
     if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\])$/.test(host)) throw new Error('桥接地址不是本机，API Key 不能经明文连接发过去。在本机运行桥接，地址用 ws://127.0.0.1:17321/ext');
   }
   const params = op === 'config' ? { url: msg.url, key: msg.key } : {};

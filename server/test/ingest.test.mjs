@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { startCenter, login, admin, personWithKey, send, ingest, post, rawRequest, sealReq, openRes, rec, centerNow } from './helpers.mjs';
+import { startCenter, login, admin, personWithKey, send, ingest, post, rawRequest, sealReq, openRes, rec, centerNow, resAad } from './helpers.mjs';
 
 const { RevokedError } = createRequire(import.meta.url)('../lib/store.js');
 
@@ -29,8 +29,10 @@ test('ping：按 Key 认出人员，回服务端版本；回应用 res 密钥 + 
   assert.equal(r.status, 200);
   assert.equal('kid' in r.json, false);
   assert.deepEqual(r.msg, { ok: true, person: '张三', server: '1.0.0' });
-  assert.throws(() => openRes(zhang.key, r.json, PING, 'req'));
-  assert.throws(() => openRes(zhang.key, r.json, '/api/v1/config'));
+  assert.throws(() => openRes(zhang.key, r.json, resAad(PING, r.box), 'req'));
+  assert.throws(() => openRes(zhang.key, r.json, resAad('/api/v1/config', r.box)));
+  assert.throws(() => openRes(zhang.key, r.json, PING), '回应绑定了这次请求的 iv：只用路径解不开');
+  assert.throws(() => openRes(zhang.key, r.json, resAad(PING, sealReq(zhang.key, PING, { ts: 1 }))), '换成别的请求的 iv 也解不开');
   const k = (await admin(c, 'GET', '/admin/api/persons')).json.persons.find((p) => p.name === '张三').keys[0];
   assert.ok(k.last_used_at > Date.now() - 60000);
   assert.equal(k.last_ip, '127.0.0.1');
@@ -154,7 +156,7 @@ test('防重放：同一个信封原样再发 → 409 replay（封好的）；�
   assert.equal(first.status, 200);
   const again = await post(c.base, INGEST, box);
   assert.equal(again.status, 409);
-  assert.deepEqual(openRes(zhang.key, again.json, INGEST).error, 'replay');
+  assert.deepEqual(openRes(zhang.key, again.json, resAad(INGEST, box)).error, 'replay');
   assert.equal((await send(c, INGEST, zhang.key, { records: [] })).status, 200);
 });
 
@@ -184,7 +186,7 @@ test('认证后：解得开但 gzip 坏、JSON 坏、不是对象、records 不�
     const r = await post(c.base, INGEST, JSON.stringify(box));
     assert.equal(r.status, 422);
     assert.equal('error' in r.json, false); // 不是明文错误
-    const m = openRes(zhang.key, r.json, INGEST);
+    const m = openRes(zhang.key, r.json, resAad(INGEST, box));
     assert.deepEqual([m.ok, m.error], [false, 'bad_request']);
     assert.equal(typeof m.message, 'string');
   }
@@ -193,9 +195,10 @@ test('认证后：解得开但 gzip 坏、JSON 坏、不是对象、records 不�
     assert.equal(r.status, 422);
     assert.equal(r.msg.error, 'bad_request');
   }
-  const arr = await post(c.base, PING, JSON.stringify(sealReq(zhang.key, PING, [1, 2])));
+  const arrBox = sealReq(zhang.key, PING, [1, 2]);
+  const arr = await post(c.base, PING, JSON.stringify(arrBox));
   assert.equal(arr.status, 422);
-  assert.equal(openRes(zhang.key, arr.json, PING).error, 'bad_request');
+  assert.equal(openRes(zhang.key, arr.json, resAad(PING, arrBox)).error, 'bad_request');
 });
 
 test('一次超过 1000 条 → 422 bad_request（封好的），一条都不收；正好 1000 条照收', async () => {
@@ -219,9 +222,10 @@ test('停用的 Key：校验通过后立刻 401 revoked（封好的），不再�
     assert.equal(r.status, 401, p);
     assert.equal(r.msg.error, 'revoked');
   }
-  const garbage = await post(c.base, INGEST, JSON.stringify(sealReq(li.key, INGEST, null, { plain: Buffer.from('not gzip') })));
+  const garbageBox = sealReq(li.key, INGEST, null, { plain: Buffer.from('not gzip') });
+  const garbage = await post(c.base, INGEST, JSON.stringify(garbageBox));
   assert.equal(garbage.status, 401);
-  assert.equal(openRes(li.key, garbage.json, INGEST).error, 'revoked');
+  assert.equal(openRes(li.key, garbage.json, resAad(INGEST, garbageBox)).error, 'revoked');
   assert.equal((await send(c, PING, second.key)).msg.person, '李四'); // 同一个人的其他 Key 照常
 });
 

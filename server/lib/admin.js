@@ -119,14 +119,16 @@ function csvCell(v) {
 }
 
 // 边写边等浏览器收：导出几个 GB 也不会全堆在内存里。drain、close 谁先到都算，另一个的监听随手摘掉
+// 浏览器取消下载、断开了：返回 false，导出循环看到就停（不能去等一个不会再来的 drain）
+const gone = (res) => res.destroyed || res.closed || res.writableEnded || !res.writable;
 function write(res, chunk) {
-  if (res.destroyed) return Promise.resolve();
-  if (res.write(chunk)) return Promise.resolve();
+  if (gone(res)) return Promise.resolve(false);
+  if (res.write(chunk)) return Promise.resolve(true);
   return new Promise((resolve) => {
     const done = () => {
       res.off('drain', done);
       res.off('close', done);
-      resolve();
+      resolve(!gone(res));
     };
     res.on('drain', done);
     res.on('close', done);
@@ -142,7 +144,7 @@ async function exportCsv(res, store, f, tz, now) {
       'content-disposition': `attachment; filename="records-${stamp(now(), tz)}.csv"`,
     });
     await write(res, `${BOM}${CSV_COLS.map(([h]) => csvCell(h)).join(',')}\r\n`);
-    for (let rows = cur.next(); rows.length && !res.destroyed; rows = cur.next()) {
+    for (let rows = cur.next(); rows.length && !gone(res); rows = cur.next()) {
       await write(res, rows.map((r) => `${CSV_COLS.map(([, get]) => csvCell(get(r, tz))).join(',')}\r\n`).join(''));
     }
     res.end();
@@ -164,9 +166,9 @@ async function exportJson(res, store, f, tz, now) {
     await write(res, '[');
     let first = true;
     // 一批 100 条：每条都要读正文、解压，一批太大会占着内存
-    for (let rows = cur.next(100); rows.length && !res.destroyed; rows = cur.next(100)) {
+    for (let rows = cur.next(100); rows.length && !gone(res); rows = cur.next(100)) {
       for (const r of rows) {
-        if (res.destroyed) break;
+        if (gone(res)) break;
         const gz = store.body(r.n);
         if (!gz) continue;
         const json = (await gunzip(gz)).toString('utf8');

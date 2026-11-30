@@ -8,7 +8,7 @@ const https = require('https');
 const { openStore } = require('./store');
 const { createApi } = require('./api');
 const { createAdmin } = require('./admin');
-const { HttpError, Aborted, sendError } = require('./http');
+const { HttpError, Aborted, sendError, sendAndClose } = require('./http');
 
 const VERSION = require('../package.json').version;
 const HOUR = 3600 * 1000;
@@ -40,8 +40,9 @@ function createApp({ dataDir, adminPassword, now = Date.now, log = defaultLog, l
     Promise.resolve(go).catch((e) => {
       if (e instanceof Aborted) return req.destroy(); // 对方断了，不用回
       if (e instanceof HttpError) {
-        if (e.status === 413) req.resume();
-        return sendError(res, e.status, e.code, e.message, e.status === 413 ? { connection: 'close' } : {});
+        // 超大请求体：回 413 后尽快断开，不陪对方慢慢传完（和上报接口一样）
+        if (e.status === 413) return sendAndClose(req, res, e.status, e.code, e.message);
+        return sendError(res, e.status, e.code, e.message);
       }
       log(`处理 ${req.method} ${pathname} 出错：${e.stack || e.message}`);
       if (res.headersSent) return res.destroy();

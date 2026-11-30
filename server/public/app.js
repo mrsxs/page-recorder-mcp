@@ -238,6 +238,7 @@
 
   async function loadRecords() {
     const seq = ++listSeq;
+    const filters = { ...state.filters }; // 这次查询用的条件：查成功了才记成「列表上显示的」，导出照它来
     const body = $('#records-body');
     body.replaceChildren(h('tr', null, h('td', { colspan: '9', class: 'muted' }, '加载中…')));
     $('#records-empty').hidden = true;
@@ -245,6 +246,7 @@
       const d = await api(`/admin/api/records?${qs({ ...state.filters, page: state.page, size: state.size })}`);
       if (seq !== listSeq) return; // 已经有更新的查询了
       state.total = d.total;
+      state.shown = { filters, total: d.total };
       body.replaceChildren(...d.items.map(recordRow));
       $('#records-empty').hidden = d.items.length > 0;
       const pages = Math.max(1, Math.ceil(d.total / state.size));
@@ -271,11 +273,12 @@
   $('#page-prev').addEventListener('click', () => { if (state.page > 1) { state.page--; loadRecords(); } });
   $('#page-next').addEventListener('click', () => { state.page++; loadRecords(); });
 
-  // 导出按列表上次查询用的条件（和看到的一致）
+  // 导出按列表上最后一次查询成功时的条件（和看到的一致）：新条件还在查、或者查失败了，都不用新条件
   function exportAs(kind) {
-    if (!state.total) { toast('没有可导出的记录', true); return; }
-    download(`/admin/api/export.${kind}?${qs({ ...state.filters, tz: TZ })}`);
-    toast(`开始导出 ${fmtNum(state.total)} 条，浏览器会下载文件`);
+    const shown = state.shown;
+    if (!shown || !shown.total) { toast('没有可导出的记录', true); return; }
+    download(`/admin/api/export.${kind}?${qs({ ...shown.filters, tz: TZ })}`);
+    toast(`开始导出 ${fmtNum(shown.total)} 条，浏览器会下载文件`);
   }
   $('#export-json').addEventListener('click', () => exportAs('json'));
   $('#export-csv').addEventListener('click', () => exportAs('csv'));

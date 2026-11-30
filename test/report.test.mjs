@@ -39,7 +39,8 @@ function fakeCenter(handler) {
       got.push({ path: req.url, msg });
       const [status, body, sealed] = handler(req.url, msg);
       res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(status === 200 ? sealRes(body, req.url) : sealed ? sealRes({ ok: false, ...body }, req.url) : body));
+      const aad = `${req.url}\n${box.iv}`; // 回应绑定这次请求的 iv
+      res.end(JSON.stringify(status === 200 ? sealRes(body, aad) : sealed ? sealRes({ ok: false, ...body }, aad) : body));
     });
   });
   return new Promise((resolve) => {
@@ -242,4 +243,43 @@ test('上报：退避期间新来的记录不提前发', async () => {
     assert.equal(s.rp.status().nextAt, next);
     assert.equal(s.rp.status().queued, 2);
   } finally { s.done(); }
+});
+
+test('上报：旧回应换到新请求上解不开（回应绑定请求 iv），不删文件；认证过的错误代码和状态码对不上，不按它停发', async () => {
+  let saved = null;
+  let mode = 'replay';
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const box = JSON.parse(Buffer.concat(chunks).toString());
+      const msg = openReq(box, req.url);
+      if (req.url !== '/api/v1/ingest') { res.writeHead(200); res.end(JSON.stringify(sealRes(accept(req.url, msg)[1], `${req.url}\n${box.iv}`))); return; }
+      if (mode === 'replay') {
+        // 第一次：正常回成功并记下来；之后：把第一次的回应原样回给新请求
+        if (!saved) saved = sealRes({ ok: true, accepted: msg.records.map((r) => r.id), duplicate: [], rejected: [] }, `${req.url}\n${box.iv}`);
+        res.writeHead(200); res.end(JSON.stringify(saved)); return;
+      }
+      // 401 里写的不是 revoked
+      res.writeHead(401); res.end(JSON.stringify(sealRes({ ok: false, error: 'busy', message: 'x' }, `${req.url}\n${box.iv}`)));
+    });
+  });
+  const port = 20000 + Math.floor(Math.random() * 10000);
+  await new Promise((r) => srv.listen(port, '127.0.0.1', r));
+  const s = setup(`http://127.0.0.1:${port}`);
+  try {
+    s.rp.enqueue([rec('r1')]);
+    await s.rp.flush();
+    assert.equal(s.rp.status().queued, 0, '第一次正常');
+    s.rp.enqueue([rec('r2')]);
+    await s.rp.setConfig({ url: `http://127.0.0.1:${port}` });
+    await s.rp.flush();
+    assert.equal(s.rp.status().queued, 1, '旧回应解不开：r2 留着');
+    assert.match(s.rp.status().lastError, /解不开/);
+    mode = 'mismatch';
+    await s.rp.setConfig({ url: `http://127.0.0.1:${port}` });
+    await s.rp.flush();
+    assert.equal(s.rp.status().blocked, '', '代码对不上：不停发');
+    assert.equal(s.rp.status().queued, 1);
+  } finally { s.done(); await new Promise((r) => srv.close(r)); }
 });
