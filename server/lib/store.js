@@ -6,7 +6,7 @@
 const fs = require('fs');
 const { DatabaseSync } = require('node:sqlite');
 const { newKey } = require('./envelope');
-const { DEFAULT_PLATFORMS } = require('./platforms');
+const { DEFAULT_PLATFORMS, platformOf } = require('./platforms');
 const { TYPES } = require('./records');
 
 const DAY = 86400000;
@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   created_at INTEGER NOT NULL,
   revoked_at INTEGER,
   last_used_at INTEGER,
-  last_ip TEXT NOT NULL DEFAULT ''
+  last_ip TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'user'
 );
 CREATE INDEX IF NOT EXISTS api_keys_person ON api_keys(person_id);
 CREATE TABLE IF NOT EXISTS records (
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS records (
 CREATE INDEX IF NOT EXISTS records_t ON records(t);
 CREATE INDEX IF NOT EXISTS records_person ON records(person_id, t);
 CREATE INDEX IF NOT EXISTS records_platform ON records(platform, t);
+CREATE INDEX IF NOT EXISTS records_unmatched ON records(n) WHERE platform = '' AND url != '';
 CREATE INDEX IF NOT EXISTS records_store ON records(store, t);
 CREATE INDEX IF NOT EXISTS records_type ON records(type, t);
 CREATE INDEX IF NOT EXISTS records_source ON records(source, t);
@@ -79,6 +81,7 @@ const DETAIL_COLS = `${LIST_COLS}, r.kid, r.browser_id, r.ext_version, r.bridge_
 const FROM = 'FROM records r LEFT JOIN persons p ON p.id = r.person_id';
 
 class StoreError extends Error {}
+const ROLES = ['user', 'admin'];
 // 写入时发现 Key 已经停用（停用发生在这个请求处理到一半时）：整批不写
 class RevokedError extends Error {}
 
@@ -111,6 +114,10 @@ function openStore(file, { now = Date.now } = {}) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").get()) db.exec('PRAGMA auto_vacuum = INCREMENTAL');
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
   db.exec(SCHEMA);
+  // 1.1.0 起 Key 分普通、管理员：老库补上这一列，原来的 Key 都算普通的
+  if (!db.prepare('PRAGMA table_info(api_keys)').all().some((c) => c.name === 'role')) {
+    db.exec("ALTER TABLE api_keys ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
+  }
   // 库文件只给自己读写（-wal、-shm 是 SQLite 照着主文件的权限建的，已经存在的也一起改）
   for (const f of [file, `${file}-wal`, `${file}-shm`]) {
     try { fs.chmodSync(f, 0o600); } catch (e) { /* 不存在，或者 Windows 上不管这个 */ }
@@ -141,12 +148,15 @@ function openStore(file, { now = Date.now } = {}) {
   if (!getMeta.get('retention')) setMeta.run('retention', JSON.stringify(DEFAULT_RETENTION));
 
   const st = {
-    keyByKid: db.prepare(`SELECT k.kid, k.key, k.person_id, k.revoked_at, p.name AS person
+    keyByKid: db.prepare(`SELECT k.kid, k.key, k.person_id, k.revoked_at, k.role, p.name AS person
       FROM api_keys k JOIN persons p ON p.id = k.person_id WHERE k.kid = ?`),
+    setRole: db.prepare('UPDATE api_keys SET role = ? WHERE kid = ?'),
+    nOf: db.prepare('SELECT n FROM records WHERE id = ?'),
+    personIdByName: db.prepare('SELECT id FROM persons WHERE name = ?'),
     keyRevoked: db.prepare('SELECT revoked_at FROM api_keys WHERE kid = ?'),
     touchKey: db.prepare('UPDATE api_keys SET last_used_at = ?, last_ip = ? WHERE kid = ?'),
     hasKid: db.prepare('SELECT 1 FROM api_keys WHERE kid = ?'),
-    insertKey: db.prepare('INSERT INTO api_keys (kid, key, person_id, created_at) VALUES (?, ?, ?, ?)'),
+    insertKey: db.prepare('INSERT INTO api_keys (kid, key, person_id, created_at, role) VALUES (?, ?, ?, ?, ?)'),
     revokeKey: db.prepare('UPDATE api_keys SET revoked_at = ? WHERE kid = ? AND revoked_at IS NULL'),
     personById: db.prepare('SELECT id, name, created_at FROM persons WHERE id = ?'),
     personByName: db.prepare('SELECT id FROM persons WHERE name = ?'),
@@ -175,26 +185,40 @@ function openStore(file, { now = Date.now } = {}) {
     const r = st.insertPerson.run(nm, now());
     return { id: Number(r.lastInsertRowid), name: nm };
   }
+  // Key 的权限：user = 普通（MCP 里只看得到自己名下的数据），admin = 管理员（全部数据，能管人员、Key、设置）。上报不分
+  const checkRole = (role) => {
+    if (!ROLES.includes(role)) throw new StoreError('权限只能是 user（普通）或 admin（管理员）');
+    return role;
+  };
   // 给人员发一个新 Key，返回全文：只有这一次能拿到，后台不再显示
-  function createKey(personId) {
+  function createKey(personId, role = 'user') {
+    checkRole(role);
     const person = st.personById.get(personId);
     if (!person) throw new StoreError('没有这个人员');
     let k = newKey();
     while (st.hasKid.get(k.kid)) k = newKey();
-    st.insertKey.run(k.kid, k.key, person.id, now());
-    return { kid: k.kid, key: k.key, person: person.name };
+    st.insertKey.run(k.kid, k.key, person.id, now(), role);
+    return { kid: k.kid, key: k.key, person: person.name, role };
   }
   function revokeKey(kid) {
     if (!st.hasKid.get(kid)) throw new StoreError('没有这个 Key');
     st.revokeKey.run(now(), kid);
   }
+  function setKeyRole(kid, role) {
+    checkRole(role);
+    const k = st.keyRevoked.get(kid);
+    if (!k) throw new StoreError('没有这个 Key');
+    if (k.revoked_at != null) throw new StoreError('这个 Key 已经停用，不能再改权限');
+    st.setRole.run(role, kid);
+  }
+  const personIdByName = (name) => { const r = st.personIdByName.get(String(name)); return r ? r.id : null; };
   const keyByKid = (kid) => st.keyByKid.get(kid) || null;
   const touchKey = (kid, ip) => st.touchKey.run(now(), String(ip || '').slice(0, 64), kid);
 
   // 人员列表：每人的 Key（不含全文）和记录数
   function listPersons() {
     const persons = db.prepare('SELECT id, name, created_at FROM persons ORDER BY created_at, id').all();
-    const keys = db.prepare('SELECT kid, person_id, created_at, revoked_at, last_used_at, last_ip FROM api_keys ORDER BY created_at, kid').all();
+    const keys = db.prepare('SELECT kid, person_id, role, created_at, revoked_at, last_used_at, last_ip FROM api_keys ORDER BY created_at, kid').all();
     const counts = new Map(db.prepare('SELECT person_id, COUNT(*) AS c FROM records GROUP BY person_id').all().map((r) => [r.person_id, r.c]));
     return persons.map((p) => ({
       ...p,
@@ -232,13 +256,15 @@ function openStore(file, { now = Date.now } = {}) {
   // 有关键词时，先把命中的行号放进一张临时表（只扫一遍全文索引），COUNT、分页、导出的每一批都直接用它。
   // 每次用完删掉；名字带序号，同时有几个查询、导出也不会互相影响
   let hitsSeq = 0;
-  function openHits(q) {
+  // person：只在这个人的记录里找（MCP 普通 Key 一定带；后台按人员筛时也省得把全库的命中都先记下来）
+  function openHits(q, person = null) {
     const kw = keywordClause(q);
     if (!kw) return null;
     const name = `kw_hits_${++hitsSeq}`;
+    const only = person == null ? '' : ' AND rowid IN (SELECT n FROM records WHERE person_id = ?)';
     db.exec(`CREATE TEMP TABLE ${name} (n INTEGER PRIMARY KEY)`);
     try {
-      db.prepare(`INSERT INTO temp.${name} (n) SELECT rowid FROM record_fts WHERE ${kw.sql}`).run(...kw.args);
+      db.prepare(`INSERT INTO temp.${name} (n) SELECT rowid FROM record_fts WHERE ${kw.sql}${only}`).run(...kw.args, ...(person == null ? [] : [person]));
     } catch (e) {
       db.exec(`DROP TABLE IF EXISTS temp.${name}`);
       throw e;
@@ -267,7 +293,7 @@ function openStore(file, { now = Date.now } = {}) {
   }
 
   function listRecords(f, page = 1, size = 50) {
-    const hits = openHits(f && f.q);
+    const hits = openHits(f && f.q, f && f.person);
     try {
       const { sql, args } = where(f, hits);
       const total = db.prepare(`SELECT COUNT(*) AS c FROM records r ${sql}`).get(...args).c;
@@ -281,7 +307,7 @@ function openStore(file, { now = Date.now } = {}) {
   // 导出用的游标：按 (t, n) 倒序一批批往下取，不先把所有行号读进内存；导出中途有删有增也不会重复、错位。
   // 用完（包括浏览器中途断开）一定要 close
   function cursor(f) {
-    let hits = openHits(f && f.q);
+    let hits = openHits(f && f.q, f && f.person);
     let after = null;
     let done = false;
     return {
@@ -298,13 +324,16 @@ function openStore(file, { now = Date.now } = {}) {
   }
   const detail = (n) => st.detail.get(n) || null;
   const body = (n) => { const row = st.body.get(n); return row ? row.gz : null; };
+  const nOf = (id) => { const r = st.nOf.get(String(id)); return r ? r.n : null; };
 
-  // 筛选下拉框的选项：库里已有的值
-  function options() {
-    const distinct = (col) => db.prepare(`SELECT DISTINCT ${col} AS v FROM records`).all().map((r) => r.v)
+  // 筛选下拉框的选项：库里已有的值。personId：只看这个人的（MCP 普通 Key）
+  function options(personId = null) {
+    const only = personId == null ? '' : 'WHERE person_id = ?';
+    const args = personId == null ? [] : [personId];
+    const distinct = (col) => db.prepare(`SELECT DISTINCT ${col} AS v FROM records ${only}`).all(...args).map((r) => r.v)
       .sort((x, y) => x.localeCompare(y, 'zh-CN'));
     return {
-      persons: db.prepare('SELECT id, name FROM persons ORDER BY name').all(),
+      persons: personId == null ? db.prepare('SELECT id, name FROM persons ORDER BY name').all() : [st.personById.get(personId)].filter(Boolean).map(({ id, name }) => ({ id, name })),
       platforms: distinct('platform'),
       stores: distinct('store'),
       scripts: distinct('script_name'),
@@ -314,39 +343,75 @@ function openStore(file, { now = Date.now } = {}) {
 
   // ---------- 统计 ----------
 
-  // tzMin：浏览器所在时区比 UTC 快多少分钟，「按天」按看的人那边的日子分
-  function stats(tzMin = 0) {
+  // tzMin：浏览器所在时区比 UTC 快多少分钟，「按天」按看的人那边的日子分。
+  // personId：只统计这个人的（MCP 普通 Key），这时不给整个库的磁盘占用
+  function stats(tzMin = 0, personId = null) {
+    const mine = personId == null ? '' : 'r.person_id = ?';
+    const me = personId == null ? [] : [personId];
+    const where = (...conds) => { const c = [mine, ...conds].filter(Boolean); return c.length ? `WHERE ${c.join(' AND ')}` : ''; };
     const off = tzMin * 60000;
     const today = Math.floor((now() + off) / DAY);
     const firstDay = today - 29;
-    const rows = db.prepare(`SELECT CAST((t + ?) / ${DAY} AS INTEGER) AS d, COUNT(*) AS c FROM records
-      WHERE t >= ? AND t < ? GROUP BY d`).all(off, firstDay * DAY - off, (today + 1) * DAY - off);
+    const rows = db.prepare(`SELECT CAST((r.t + ?) / ${DAY} AS INTEGER) AS d, COUNT(*) AS c FROM records r
+      ${where('r.t >= ?', 'r.t < ?')} GROUP BY d`).all(off, ...me, firstDay * DAY - off, (today + 1) * DAY - off);
     const byDay = new Map(rows.map((r) => [r.d, r.c]));
     const daily = [];
     for (let d = firstDay; d <= today; d++) daily.push({ day: new Date(d * DAY).toISOString().slice(0, 10), count: byDay.get(d) || 0 });
-    const total = db.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS size, COALESCE(SUM(stored), 0) AS stored FROM records').get();
+    const total = db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(r.size), 0) AS size, COALESCE(SUM(r.stored), 0) AS stored FROM records r ${where()}`).get(...me);
     const fileSize = (f) => { try { return fs.statSync(f).size; } catch (e) { return 0; } };
     return {
       total,
-      disk: fileSize(file) + fileSize(`${file}-wal`) + fileSize(`${file}-shm`),
+      ...(personId == null ? { disk: fileSize(file) + fileSize(`${file}-wal`) + fileSize(`${file}-shm`) } : {}),
       daily,
-      byType: db.prepare('SELECT type, COUNT(*) AS count, COALESCE(SUM(stored), 0) AS stored FROM records GROUP BY type ORDER BY count DESC').all(),
+      byType: db.prepare(`SELECT r.type, COUNT(*) AS count, COALESCE(SUM(r.stored), 0) AS stored FROM records r ${where()} GROUP BY r.type ORDER BY count DESC`).all(...me),
       byPerson: db.prepare(`SELECT p.name, COUNT(*) AS count FROM records r JOIN persons p ON p.id = r.person_id
-        GROUP BY r.person_id ORDER BY count DESC`).all(),
-      byPlatform: db.prepare('SELECT platform, COUNT(*) AS count FROM records GROUP BY platform ORDER BY count DESC').all(),
-      byStore: db.prepare('SELECT platform, store, COUNT(*) AS count FROM records GROUP BY platform, store ORDER BY count DESC LIMIT 100').all(),
+        ${where()} GROUP BY r.person_id ORDER BY count DESC`).all(...me),
+      byPlatform: db.prepare(`SELECT r.platform, COUNT(*) AS count FROM records r ${where()} GROUP BY r.platform ORDER BY count DESC`).all(...me),
+      byStore: db.prepare(`SELECT r.platform, r.store, COUNT(*) AS count FROM records r ${where()} GROUP BY r.platform, r.store ORDER BY count DESC LIMIT 100`).all(...me),
     };
   }
 
   // ---------- 设置和清理 ----------
 
+  // 又存了一次规则就开始新的一轮（从头按新规则补），旧的一轮看到就停：不然它让出之后还会按旧规则往里写
+  let fillGen = 0;
+  let closed = false; // 关库后（停机）还没补完的一轮也停下
   const getPlatforms = () => readJson('platforms', DEFAULT_PLATFORMS);
-  const setPlatforms = (list) => setMeta.run('platforms', JSON.stringify(list));
+  // 存了新规则，正在跑的补平台（按旧规则）就该停：在这里就让它看到代数变了，不靠调用方紧接着再调 fillPlatforms
+  const setPlatforms = (list) => { fillGen++; setMeta.run('platforms', JSON.stringify(list)); };
+  // 平台规则改了以后：还没认出平台的记录按新规则从网址再认一次，认过的不动。按 n 往后一批一批做，
+  // 每批一个事务，批之间让出事件循环（接收、后台照常响应）。返回补上了几条
+  async function fillPlatforms(rules, { batchSize = 1000, pause = pauseTurn } = {}) {
+    if (closed) return 0;
+    const gen = ++fillGen;
+    const pick = db.prepare("SELECT n, url FROM records WHERE platform = '' AND url != '' AND n > ? ORDER BY n LIMIT ?");
+    const set = db.prepare("UPDATE records SET platform = ? WHERE n = ? AND platform = ''");
+    let last = 0;
+    let filled = 0;
+    for (;;) {
+      if (gen !== fillGen || closed) break;
+      const rows = pick.all(last, batchSize);
+      if (!rows.length) break;
+      last = rows[rows.length - 1].n;
+      const hits = [];
+      for (const r of rows) {
+        const p = platformOf(r.url, rules);
+        if (p) hits.push([p, r.n]);
+      }
+      if (hits.length) filled += tx(() => hits.reduce((k, [p, n]) => k + Number(set.run(p, n).changes), 0));
+      if (rows.length < batchSize) break;
+      await pause();
+    }
+    return filled;
+  }
   const getRetention = () => ({ ...DEFAULT_RETENTION, ...readJson('retention', {}) });
   function setRetention(input) {
     const out = {};
     for (const type of TYPES) {
-      const v = input && input[type] != null ? Number(input[type]) : 0;
+      const raw = input ? input[type] : null;
+      // 只收数字或数字文字：true、数组这些转成数字会悄悄变成 1 天、0 天
+      if (raw != null && typeof raw !== 'number' && !(typeof raw === 'string' && /^\s*\d+\s*$/.test(raw))) throw new StoreError(`${type} 的保留天数要是 0 到 36500 的整数（0 = 不删）`);
+      const v = raw != null ? Number(raw) : 0;
       if (!Number.isInteger(v) || v < 0 || v > 36500) throw new StoreError(`${type} 的保留天数要是 0 到 36500 的整数（0 = 不删）`);
       out[type] = v;
     }
@@ -394,11 +459,11 @@ function openStore(file, { now = Date.now } = {}) {
   }
 
   return {
-    file, createPerson, createKey, revokeKey, keyByKid, touchKey, listPersons,
-    hasRecord, insertRecords, listRecords, cursor, detail, body, options, stats,
-    getPlatforms, setPlatforms, getRetention, setRetention, cleanup, backup,
-    close: () => db.close(),
+    file, createPerson, createKey, revokeKey, setKeyRole, keyByKid, touchKey, listPersons, personIdByName,
+    hasRecord, insertRecords, listRecords, cursor, detail, body, nOf, options, stats,
+    getPlatforms, setPlatforms, fillPlatforms, getRetention, setRetention, cleanup, backup,
+    close: () => { closed = true; db.close(); },
   };
 }
 
-module.exports = { openStore, StoreError, RevokedError, keywordClause, DAY };
+module.exports = { openStore, StoreError, RevokedError, keywordClause, DAY, ROLES };

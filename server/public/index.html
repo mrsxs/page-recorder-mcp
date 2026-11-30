@@ -152,14 +152,35 @@
       <div class="panel">
         <div class="panel-head">
           <h3>平台规则</h3>
-          <span class="muted small">网址的主机名等于某个 host、或以「.host」结尾，就算这个平台。各台桥接连上中心后用这份。</span>
+          <span class="muted small">按网址的域名认平台，子域名也算（填 mabangerp.com，aamz.mabangerp.com 也认成它）。中心收到的记录马上按这份认；加了新平台，之前没认出平台的记录也会补上。</span>
         </div>
-        <textarea id="platforms-text" class="code-input" spellcheck="false" rows="18"></textarea>
+        <form id="platform-form" class="platform-form">
+          <label class="field"><span>平台名称</span><input name="name" maxlength="64" placeholder="比如 马帮" required></label>
+          <label class="field"><span>域名</span><input name="hosts" maxlength="4000" placeholder="mabangerp.com，多个用逗号或空格隔开；也可以直接粘网址" required></label>
+          <button class="btn primary" type="submit">添加平台</button>
+        </form>
         <p class="form-error" id="platforms-error" role="alert"></p>
+        <div id="platforms-list" class="platforms"></div>
         <div class="filter-actions">
-          <button class="btn primary" type="button" id="platforms-save">保存平台规则</button>
-          <button class="btn" type="button" id="platforms-format">整理格式</button>
-          <button class="btn" type="button" id="platforms-default">填入默认规则</button>
+          <button class="btn" type="button" id="platforms-default">恢复默认规则</button>
+          <span class="muted small">扩展弹窗里的店铺表要等桥接重新取规则（最多 6 小时）；想马上用，在弹窗「设置 → 数据上报」点「测试连接」。</span>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3>AI 工具（MCP）</h3>
+          <span class="muted small">WorkBuddy、Claude 这些支持 MCP 的 AI 工具接上中心后，可以直接让它查记录、做汇总；管理员 Key 还能让它管人员、Key 和设置。</span>
+        </div>
+        <dl class="meta mcp-info">
+          <dt>地址</dt><dd><code id="mcp-url"></code>（Streamable HTTP）</dd>
+          <dt>认证</dt><dd>请求头 <code>Authorization: Bearer &lt;API Key&gt;</code>，Key 就是「人员与 Key」里发给各人的那个</dd>
+          <dt>普通 Key</dt><dd>只看得到自己名下的记录、统计</dd>
+          <dt>管理员 Key</dt><dd>看得到所有人的数据，还能管人员、Key、保留期、平台规则。发 Key 时选，之后在「人员与 Key」里也能改</dd>
+        </dl>
+        <pre class="json" id="mcp-config"></pre>
+        <div class="filter-actions">
+          <button class="btn" type="button" id="mcp-copy">复制配置</button>
+          <span class="muted small">把 &lt;API Key&gt; 换成自己的 Key。中心没开 HTTPS 时，Key 在局域网里是明文传的，别给不该看全部数据的人管理员 Key。</span>
         </div>
       </div>
     </section>

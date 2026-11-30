@@ -1,4 +1,4 @@
-// 把各部分装起来：一个 HTTP(S) 服务，/api/v1/* 给桥接，其余给管理后台；外加每小时一次的过期清理。
+// 把各部分装起来：一个 HTTP(S) 服务，/api/v1/* 给桥接，/mcp 给 AI 工具，其余给管理后台；外加每小时一次的过期清理。
 // index.js 从环境变量读配置后调这里；测试直接调，传临时数据目录、假时钟、调小的限额。
 'use strict';
 const fs = require('fs');
@@ -8,6 +8,7 @@ const https = require('https');
 const { openStore } = require('./store');
 const { createApi } = require('./api');
 const { createAdmin } = require('./admin');
+const { createMcp } = require('./mcp');
 const { HttpError, Aborted, sendError, sendAndClose } = require('./http');
 
 const VERSION = require('../package.json').version;
@@ -23,6 +24,7 @@ function createApp({ dataDir, adminPassword, now = Date.now, log = defaultLog, l
   const store = openStore(path.join(dataDir, 'report.db'), { now });
   const api = createApi({ store, version: VERSION, now, log, limits });
   const admin = createAdmin({ store, adminPassword, now, log, secure: !!tls });
+  const mcp = createMcp({ store, now, log, version: VERSION, secure: !!tls });
 
   // 正在处理的请求数：停机时等它们处理完再关库
   let active = 0;
@@ -36,7 +38,8 @@ function createApp({ dataDir, adminPassword, now = Date.now, log = defaultLog, l
     const pathname = req.url.split('?')[0];
     const go = pathname.startsWith('/api/') ? api.handle(req, res)
       : pathname === '/healthz' ? Promise.resolve(res.end('ok'))
-        : admin.handle(req, res);
+        : pathname === '/mcp' ? mcp.handle(req, res)
+          : admin.handle(req, res);
     Promise.resolve(go).catch((e) => {
       if (e instanceof Aborted) return req.destroy(); // 对方断了，不用回
       if (e instanceof HttpError) {

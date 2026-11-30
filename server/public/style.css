@@ -231,10 +231,13 @@ input[type="number"] { width: 90px; font-variant-numeric: tabular-nums; }
 .person-head h3 { font-size: var(--fs-lg); }
 .person .grid tbody tr { cursor: default; }
 .person .grid { table-layout: fixed; }
-.person .grid th:nth-child(1) { width: 22%; }
-.person .grid th:nth-child(2) { width: 18%; }
-.person .grid th:nth-child(3), .person .grid th:nth-child(4) { width: 18%; }
-.person .grid th:nth-child(6) { width: 80px; }
+.person .grid th:nth-child(1) { width: 20%; }
+.person .grid th:nth-child(2) { width: 80px; }
+.person .grid th:nth-child(3) { width: 16%; }
+.person .grid th:nth-child(4), .person .grid th:nth-child(5) { width: 16%; }
+.person .grid th:nth-child(7) { width: 160px; }
+.person .grid td.num { white-space: nowrap; }
+.person .grid td.num .btn + .btn { margin-left: 4px; }
 .person .grid th { position: static; }
 .person .grid td { overflow: hidden; text-overflow: ellipsis; }
 .person .none { padding: 10px 12px; color: var(--text-3); }
@@ -287,8 +290,24 @@ input[type="number"] { width: 90px; font-variant-numeric: tabular-nums; }
 .retention .filter-actions { grid-column: auto; }
 .with-unit { display: flex; align-items: center; gap: 6px; }
 .with-unit em { font-style: normal; color: var(--text-3); }
-.code-input { width: 100%; padding: 12px; font: var(--fs-sm)/1.6 var(--mono); resize: vertical; background: var(--surface); border-radius: var(--r-md); tab-size: 2; }
-.panel:has(#platforms-error:not(:empty)) .code-input { border-color: var(--red); }
+/* 平台规则：上面一行添加表单，下面每个平台一行（名称、域名标签、加域名、改名删除） */
+.platform-form { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(240px, 3fr) auto; gap: 10px 12px; align-items: end; }
+.platforms { margin-top: 12px; border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; background: var(--surface); }
+.platforms .none { padding: 12px; }
+.platform { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 12px; border-top: 1px solid var(--border-subtle); }
+.platform:first-child { border-top: 0; }
+.platform-name { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
+.platform-name b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.platform-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.host-chip { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; padding: 0 2px 0 8px; font: var(--fs-sm)/24px var(--mono); background: var(--surface-elevated); border: 1px solid var(--border); border-radius: var(--r-xs); overflow-wrap: anywhere; }
+.chip-x { width: 20px; height: 20px; border: 0; border-radius: var(--r-xs); background: none; color: var(--text-3); cursor: pointer; font-size: 14px; line-height: 1; }
+.chip-x:hover { color: var(--red); background: var(--red-bg); }
+.host-add { display: inline-flex; gap: 4px; }
+.host-add input { width: 150px; height: 26px; font-size: var(--fs-sm); }
+.platform-actions { display: flex; gap: 4px; }
+/* AI 工具（MCP）接入说明 */
+.meta.mcp-info { grid-template-columns: 90px minmax(0, 1fr); margin-bottom: 10px; }
+.mcp-info code { font: var(--fs-sm) var(--mono); background: var(--surface-2); padding: 1px 5px; border-radius: var(--r-xs); border: 1px solid var(--border); }
 .panel .form-error { margin-top: 6px; }
 .panel .filter-actions { margin-top: 10px; }
 
@@ -319,6 +338,8 @@ input[type="number"] { width: 90px; font-variant-numeric: tabular-nums; }
   .main { padding: 12px; }
   .filters .grow { grid-column: 1 / -1; }
   #export-json { margin-left: 0; }
+  .platform-form, .platform { grid-template-columns: minmax(0, 1fr); }
+  .platform-form .btn { justify-self: start; }
 }
 
 @media (prefers-reduced-motion: reduce) {

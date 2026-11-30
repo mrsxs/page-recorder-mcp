@@ -13,11 +13,11 @@ const { HttpError, BASE_HEADERS, sendJson, sendError, readBody, clientIp } = req
 const { StoreError } = require('./store');
 const { TYPES } = require('./records');
 const { DEFAULT_PLATFORMS, validatePlatforms } = require('./platforms');
+const { createLimiter, MIN } = require('./limiter');
 
 const gunzip = promisify(zlib.gunzip);
 const COOKIE = 'pr_admin';
 const SESSION_MS = 12 * 3600 * 1000;
-const MIN = 60 * 1000;
 const MAX_ADMIN_BODY = 2 * 1024 * 1024;
 const BOM = '﻿'; // CSV 开头的 BOM：Windows 上的 Excel 靠它认出是 UTF-8，不然中文乱码
 const PUBLIC = path.join(__dirname, '..', 'public');
@@ -189,7 +189,7 @@ async function exportJson(res, store, f, tz, now) {
 function createAdmin({ store, adminPassword, now, log, secure = false }) {
   const passHash = sha256(adminPassword);
   const sessions = new Map(); // sha256(token) → 过期时间
-  const fails = new Map(); // ip → { n, last, until }：登录失败次数；按最近一次失败排（Map 的顺序）
+  const { blockedFor, failed, clear: clearFails } = createLimiter({ now }); // 登录失败限速
   const loggingIn = new Set(); // 正在处理登录的 ip：同一个地址同时只处理一个
   const cookieAttrs = `HttpOnly; SameSite=Strict; Path=/${secure ? '; Secure' : ''}`;
   const files = {};
@@ -221,24 +221,6 @@ function createAdmin({ store, adminPassword, now, log, secure = false }) {
     return `${COOKIE}=${t}; ${cookieAttrs}; Max-Age=${SESSION_MS / 1000}`;
   }
 
-  // ---- 登录限速：同一个地址连错 5 次，锁 1 分钟；之后每错一次锁的时间翻倍，最长 30 分钟。一小时没再错就清零 ----
-  function blockedFor(ip) {
-    const f = fails.get(ip);
-    return f && f.until > now() ? f.until - now() : 0;
-  }
-  function failed(ip) {
-    const old = fails.get(ip);
-    const f = old && now() - old.last < 60 * MIN ? old : { n: 0 };
-    f.n++;
-    f.last = now();
-    f.until = f.n >= 5 ? now() + Math.min(30 * MIN, MIN * 2 ** (f.n - 5)) : 0;
-    fails.delete(ip); // 先删再加：Map 里的顺序就是最近失败的顺序，淘汰时丢的是最久没动静的
-    fails.set(ip, f);
-    if (fails.size > 5000) {
-      for (const [k, v] of fails) if (now() - v.last >= 60 * MIN && v.until <= now()) fails.delete(k);
-      while (fails.size > 5000) fails.delete(fails.keys().next().value);
-    }
-  }
   const tooMany = (res, wait) => sendError(res, 429, 'too_many_attempts', `密码错误次数太多，请 ${Math.ceil(wait / MIN)} 分钟后再试`);
 
   async function jsonBody(req) {
@@ -267,7 +249,7 @@ function createAdmin({ store, adminPassword, now, log, secure = false }) {
         log(`后台登录失败：${ip}`);
         return sendError(res, 401, 'bad_password', '密码不对');
       }
-      fails.delete(ip);
+      clearFails(ip);
       return sendJson(res, 200, { ok: true }, { 'set-cookie': newSession() });
     } finally {
       loggingIn.delete(ip);
@@ -313,15 +295,22 @@ function createAdmin({ store, adminPassword, now, log, secure = false }) {
       log(`新建人员：${p.name}`);
       return sendJson(res, 200, { ok: true, person: p });
     }],
-    ['POST', /^\/admin\/api\/persons\/(\d{1,15})\/keys$/, (req, res, q, id) => {
-      const k = store.createKey(Number(id));
-      log(`给 ${k.person} 发了 Key：${k.kid}`);
-      return sendJson(res, 200, { ok: true, kid: k.kid, key: k.key });
+    ['POST', /^\/admin\/api\/persons\/(\d{1,15})\/keys$/, async (req, res, q, id) => {
+      const { role = 'user' } = await jsonBody(req);
+      const k = store.createKey(Number(id), role);
+      log(`给 ${k.person} 发了${k.role === 'admin' ? '管理员' : '普通'} Key：${k.kid}`);
+      return sendJson(res, 200, { ok: true, kid: k.kid, key: k.key, role: k.role });
     }],
     ['POST', /^\/admin\/api\/keys\/([a-z0-9]{10})\/revoke$/, (req, res, q, kid) => {
       store.revokeKey(kid);
       log(`停用了 Key：${kid}`);
       return sendJson(res, 200, { ok: true });
+    }],
+    ['POST', /^\/admin\/api\/keys\/([a-z0-9]{10})\/role$/, async (req, res, q, kid) => {
+      const { role } = await jsonBody(req);
+      store.setKeyRole(kid, role);
+      log(`Key ${kid} 改成${role === 'admin' ? '管理员' : '普通'}权限`);
+      return sendJson(res, 200, { ok: true, role });
     }],
     ['GET', /^\/admin\/api\/stats$/, (req, res, q) => sendJson(res, 200, { ok: true, ...store.stats(parseTz(q)) })],
     ['GET', /^\/admin\/api\/settings$/, (req, res) => sendJson(res, 200, {
@@ -339,8 +328,9 @@ function createAdmin({ store, adminPassword, now, log, secure = false }) {
         throw badRequest(e.message);
       }
       store.setPlatforms(platforms);
-      log(`平台规则已更新：${platforms.length} 个平台`);
-      return sendJson(res, 200, { ok: true, platforms });
+      const filled = await store.fillPlatforms(platforms);
+      log(`平台规则已更新：${platforms.length} 个平台${filled ? `，${filled} 条之前没认出平台的记录补上了` : ''}`);
+      return sendJson(res, 200, { ok: true, platforms, filled });
     }],
   ];
 
@@ -384,4 +374,4 @@ function createAdmin({ store, adminPassword, now, log, secure = false }) {
   return { handle };
 }
 
-module.exports = { createAdmin, parseFilters, csvCell, fmtTime };
+module.exports = { createAdmin, parseFilters, parseTz, csvCell, fmtTime, CSV_COLS, BOM };
