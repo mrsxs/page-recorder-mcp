@@ -6,6 +6,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { createRequire } from 'node:module';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -232,6 +233,7 @@ test('上报（扩展）：脚本存进脚本库后要报的先记下来，后�
   assert.equal(q.length, 1);
   assert.equal(q[0].type, 'script');
   assert.equal(q[0].data.format, 'page-recorder-package');
+  assert.equal(q[0].at, 1, '脚本记录的时间是这一版的保存时间（中心按它挑最新版、比新旧）');
   assert.deepEqual(store.get('rqScriptDue'), {}, '报过就从待报里去掉');
 
   const c = await bg.load();
@@ -253,4 +255,139 @@ test('上报（扩展）：脚本 id 叫 constructor 这类名字也照常上报
   assert.equal(q.length, 1);
   assert.match(q[0].browser.instanceId, /^[0-9a-f]{16}/);
   assert.equal(store.get('instanceId'), q[0].browser.instanceId);
+});
+
+test('经中心同步（扩展）：读列表记下团队共享状态、清掉脚本库里没了的接收记录；接收时带上确认时的版本，收下后记住是中心的哪一版', async () => {
+  const { bg, store, sent } = loadBackground({
+    instanceId: 'inst1', reportCfg: { enabled: true, stores: {} },
+    'lib:a': { ...item('a'), savedAt: 7 }, 'lib:t': { ...item('t'), savedAt: 8 },
+    libIndex: [{ id: 'a', name: '脚本 a', savedAt: 7 }, { id: 't', name: '脚本 t', savedAt: 8 }],
+    centerRecv: { t: { personId: 2, version: 'old', savedAt: 1, localSavedAt: 8 }, gone: { personId: 2, version: 'x', savedAt: 1, localSavedAt: 1 } },
+  });
+  const c = await bg.load();
+  c.settings.bridgeEnabled = true;
+  c.settings.bridgeUrl = 'ws://127.0.0.1:17321/ext';
+  bg.bridgeConnect();
+  const reply = async (event, data) => {
+    await settle();
+    const ask = sent.filter((m) => m.event === event).pop();
+    await bg.bridgeHandle('bridgeReply', { req: ask.req, ok: true, data });
+    return ask;
+  };
+
+  const p = bg.handle({ type: 'centerList' }, {});
+  await reply('centerScripts', { person: '张三', personId: 1, mine: [{ personId: 1, id: 'a', shared: true }, { personId: 1, id: 'b', shared: false }], team: [] });
+  const r = plain(await p);
+  assert.equal(r.instanceId, 'inst1');
+  assert.equal(r.list.person, '张三');
+  assert.deepEqual(Object.keys(r.recv), ['t'], '脚本库里已经没有的接收记录清掉');
+  assert.deepEqual(store.get('centerShared'), { a: true });
+  assert.deepEqual(plain((await bg.handle({ type: 'getData' }, {})).centerShared), { a: true }, '弹窗拿得到，卡片「⋯」按它显示');
+  // 新版中心给 sharedIds（含还没传上去就先共享的）：按它记
+  const p2 = bg.handle({ type: 'centerList' }, {});
+  await reply('centerScripts', { person: '张三', personId: 1, mine: [{ personId: 1, id: 'a', shared: true }], team: [], sharedIds: ['a', 'notyet'] });
+  await p2;
+  assert.deepEqual(store.get('centerShared'), { a: true, notyet: true });
+
+  const q = bg.handle({ type: 'centerReceive', center: 'http://c', items: [{ personId: 2, id: 't' }, { personId: 'x', id: 'bad' }, { personId: 3, id: 'new' }] }, {});
+  const ask = await reply('centerReceive', { received: [{ id: 't', personId: 2, version: 'v2', savedAt: 5, localSavedAt: 9 }], failed: [{ id: 'new', error: '中心没有这条脚本' }] });
+  assert.deepEqual(plain(ask.items), [{ personId: 2, id: 't' }, { personId: 3, id: 'new' }], '格式不对的不发给桥接');
+  assert.deepEqual(plain(ask.expect), { t: 8, new: 0 }, '确认时这里的版本，没有的是 0');
+  assert.equal(ask.center, 'http://c', '弹窗看的是哪个中心的列表，桥接核对');
+  assert.equal(plain(await q).received.length, 1);
+});
+
+test('经中心同步（扩展）：收下一条就记下是哪个中心上谁的哪一版（和脚本一起落盘）；之前排着没报的那次不报了，免得把收来的当成自己的传上去', async () => {
+  const { bg, store } = loadBackground({
+    instanceId: 'inst1', reportCfg: { enabled: true, stores: {} }, rqScriptDue: { t: Date.now() + 5000, other: Date.now() + 5000 },
+    'lib:t': { ...item('t'), savedAt: 8 }, libIndex: [{ id: 't', name: '脚本 t', savedAt: 8 }],
+  });
+  const c = await bg.load();
+  const raw = { ...item('t'), name: '李四的 t', savedAt: 5, state: { id: 't', startUrl: 'https://sellerhub.shein.com/' }, events: [] };
+  const r = await bg.applySharedItem(c, raw, { fromLan: true, expectAt: 8, center: { url: 'http://c', personId: 2, version: 'v2', savedAt: 5 } });
+  assert.equal(r.ok, true);
+  assert.deepEqual(store.get('centerRecv').t, { center: 'http://c', personId: 2, version: 'v2', savedAt: 5, localSavedAt: r.savedAt });
+  assert.deepEqual(Object.keys(store.get('rqScriptDue')), ['other'], '这条之前排着的上报撤掉，别的不动');
+  // 脚本 id 叫 __proto__ 也按普通的一条记
+  const p = await bg.applySharedItem(c, { ...raw, id: '__proto__', state: { id: '__proto__', startUrl: 'https://sellerhub.shein.com/' } }, { fromLan: true, expectAt: 0, center: { url: 'http://c', personId: 2, version: 'v9', savedAt: 5 } });
+  assert.equal(p.ok, true);
+  assert.equal(Object.hasOwn(store.get('centerRecv'), '__proto__'), true);
+});
+
+test('经中心同步（扩展）：共享到团队要上报开着、这条没设成不上报；中心还没有这条就马上传一份；补传跳过不上报的', async () => {
+  const { bg, store, sent } = loadBackground({
+    instanceId: 'inst1', reportCfg: { enabled: false, stores: {} },
+    'lib:a': { ...item('a'), savedAt: 7 }, 'lib:n': { ...item('n'), savedAt: 8 },
+    libIndex: [{ id: 'a', name: '脚本 a', savedAt: 7 }, { id: 'n', name: '脚本 n', savedAt: 8 }],
+  });
+  const c = await bg.load();
+  c.settings.bridgeEnabled = true;
+  c.settings.bridgeUrl = 'ws://127.0.0.1:17321/ext';
+  bg.bridgeConnect();
+  await assert.rejects(bg.handle({ type: 'centerShare', id: 'a', on: true }, {}), /打开上报开关/);
+  await assert.rejects(bg.handle({ type: 'centerUpload', ids: ['a'] }, {}), /打开上报开关/);
+  await bg.handle({ type: 'reportSet', enabled: true }, {});
+  await bg.handle({ type: 'reportOffSet', id: 'n', off: true }, {});
+  await assert.rejects(bg.handle({ type: 'centerShare', id: 'n', on: true }, {}), /不上报/);
+  await assert.rejects(bg.handle({ type: 'centerShare', id: 'zz', on: true }, {}), /没有这条/);
+
+  const p = bg.handle({ type: 'centerShare', id: 'a', on: true }, {});
+  await settle();
+  const ask = sent.filter((m) => m.event === 'centerShare').pop();
+  assert.deepEqual([ask.id, ask.on], ['a', true]);
+  await bg.bridgeHandle('bridgeReply', { req: ask.req, ok: true, data: { shared: true, exists: false } });
+  assert.deepEqual(plain(await p), { shared: true, exists: false, uploading: true });
+  assert.deepEqual(store.get('centerShared'), { a: true });
+  assert.ok(Object.hasOwn(store.get('rqScriptDue'), 'a'), '中心还没有：排进上报');
+  // 中心上有，但比这里旧（上报关着时改过）：也补传；中心上的不比这里旧就不传
+  for (const [savedAt, want] of [[3, true], [7, false]]) {
+    await bg.handle({ type: 'reportSet', enabled: true }, {});
+    const x = bg.handle({ type: 'centerShare', id: 'a', on: true }, {});
+    await settle();
+    const k = sent.filter((m) => m.event === 'centerShare').pop();
+    await bg.bridgeHandle('bridgeReply', { req: k.req, ok: true, data: { shared: true, exists: true, savedAt } });
+    assert.equal(plain(await x).uploading, want, `中心上的保存时间 ${savedAt}，这里 7`);
+  }
+
+  const u = plain(await bg.handle({ type: 'centerUpload', ids: ['a', 'n', 'zz'] }, {}));
+  assert.equal(u.queued, 1, '设成不上报的、脚本库里没有的不传');
+
+  const off = bg.handle({ type: 'centerShare', id: 'a', on: false }, {});
+  await settle();
+  const ask2 = sent.filter((m) => m.event === 'centerShare').pop();
+  await bg.bridgeHandle('bridgeReply', { req: ask2.req, ok: true, data: { shared: false, exists: true } });
+  assert.equal(plain(await off).uploading, false);
+  assert.deepEqual(store.get('centerShared'), {});
+});
+
+test('经中心同步（扩展）：上报出去的录制包经中心收回来，能放进另一个浏览器的脚本库，按导入的对待；中心发来的格式不对的不收', async () => {
+  const { centerItem } = createRequire(import.meta.url)('../bridge/center.js');
+  const { bg } = loadBackground();
+  const c = await bg.load();
+  const target = { selectors: ['input[name=kw]'], tag: 'input', kind: '输入框', label: '商品名称', desc: '商品名称', ctx: {} };
+  const events = [
+    { kind: 'step', id: 's0', ts: 1, type: 'navigate', url: 'https://sellerhub.shein.com/#/goods/list' },
+    { kind: 'step', id: 's1', ts: 3, type: 'fill', target, value: '手机壳' },
+    { kind: 'request', id: 'r1', ts: 5, endTs: 6, via: 'fetch', method: 'GET', url: 'https://sellerhub.shein.com/api/goods/list?keyword=x&page=1', pageUrl: 'https://sellerhub.shein.com/#/goods/list', requestHeaders: { authorization: 'Bearer secret' }, status: 200, responseHeaders: {}, responseBody: { type: 'json', value: { code: 0, data: { list: [{ a: 1 }] } } } },
+    { kind: 'request', id: 'r2', ts: 7, endTs: 8, via: 'fetch', method: 'POST', url: 'https://sellerhub.shein.com/api/goods/export', pageUrl: 'https://sellerhub.shein.com/#/goods/list', requestHeaders: { 'content-type': 'application/json' }, requestBody: { type: 'json', value: { keyword: '手机壳', page: 1 } }, status: 200, responseHeaders: {}, responseBody: { type: 'json', value: { ok: 1 } } },
+  ];
+  const mine = { id: 'abc_1', name: 'SHEIN 商品搜索', description: '搜商品', savedAt: 123, state: { id: 'abc_1', startUrl: 'https://sellerhub.shein.com/#/goods/list' }, events, apiOverrides: {}, aiDocs: {}, settings: c.settings };
+  // 中心存的就是上报记录的 data（JSON 存取一遍），桥接按 centerItem 换成脚本库的一条
+  const data = JSON.parse(JSON.stringify(bg.packageOf(mine)));
+  const raw = centerItem({ name: 'SHEIN 商品搜索', savedAt: 456, data }, 'abc_1');
+  const r = await bg.applySharedItem(c, raw, { fromLan: true, expectAt: 0 });
+  assert.equal(r.ok, true);
+  const got = c.libIndex.find((x) => x.id === 'abc_1');
+  assert.equal(got.name, 'SHEIN 商品搜索');
+  assert.equal(got.imported, true, '经中心收来的按导入的对待');
+  const lib = await bg.getLibItem(c, 'abc_1');
+  assert.equal(lib.description, '搜商品');
+  assert.equal(lib.events.length, 4);
+  assert.equal(JSON.stringify(lib.events).includes('Bearer secret'), false, '上报时就脱敏了');
+
+  assert.throws(() => centerItem({ data: { format: 'other', item: {} } }, 'x'), /不是录制包/);
+  assert.throws(() => centerItem({ data: { preview: '{"format"' } }, 'x'), /不是录制包/);
+  // 地址不是 http(s) 的、内容乱的，扩展照导入录制包的规矩拒收
+  const evil = centerItem({ savedAt: 1, data: { format: 'page-recorder-package', item: { name: 'x', state: { startUrl: 'javascript:alert(1)' }, events: [] } } }, 'evil');
+  await assert.rejects(async () => bg.applySharedItem(c, evil, { fromLan: true, expectAt: 0 }), /格式不对|http\(s\)/);
 });

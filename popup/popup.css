@@ -418,13 +418,16 @@ main { flex: 1; min-height: 0; overflow: auto; }
 .laninfo .lrow button { padding: 1px 6px; }
 .laninfo .hint { margin-top: 6px; font-size: var(--fs-xs); }
 .laninfo a { color: var(--indigo); }
+.laninfo .err { color: var(--red); margin-bottom: 4px; }
 .lanhead { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); font-weight: 600; }
 .lanhead small { display: block; font-weight: 400; color: var(--text-3); }
 .lanpeer { display: flex; gap: 6px; margin: 8px 0; }
 .lanpeer input { flex: 1; min-width: 0; font-family: var(--mono); }
 .lanpeer #lanCode { flex: 0 0 120px; }
-#lanList:not(:empty) { border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
-#lanList > .hint { display: block; padding: 8px 12px; }
+#lanList:not(:empty), #centerList:not(:empty) { border: 1px solid var(--border); border-radius: var(--r-md); overflow: hidden; }
+#lanList > .hint, #centerList > .hint { display: block; padding: 8px 12px; }
+.lanpeer .spacer { flex: 1; }
+.tag.hot { background: var(--green-bg); color: var(--green); }
 .lanitem { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); }
 .lanitem:last-child { border-bottom: none; }
 .lanitem .li-main { flex: 1; min-width: 0; }

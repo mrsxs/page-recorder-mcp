@@ -39,6 +39,9 @@ AAD   = 请求：接口路径，比如 "/api/v1/ingest"
 | `/api/v1/ping` | `{ "ts": 毫秒 }` | `{ "ok": true, "person": "张三", "server": "1.0.0" }` |
 | `/api/v1/config` | `{ "ts": 毫秒 }` | `{ "ok": true, "platforms": [平台规则] }` |
 | `/api/v1/ingest` | `{ "ts": 毫秒, "records": [记录] }` | `{ "ok": true, "accepted": [id], "duplicate": [id], "rejected": [{ "id", "error" }] }` |
+| `/api/v1/scripts` | `{ "ts": 毫秒 }` | 能同步的脚本列表，见「脚本同步」 |
+| `/api/v1/scripts/get` | `{ "ts": 毫秒, "person": 人员 id, "id": "脚本 id" }` | 一条脚本最新那版的录制包 |
+| `/api/v1/scripts/share` | `{ "ts": 毫秒, "id": "脚本 id", "on": true \| false }` | `{ "ok": true, "shared": 布尔, "exists": 布尔, "savedAt": 中心上最新那版的保存时间（没有是 0） }` |
 
 - **`ts` 必填**：发送时的本机时间（毫秒，数字）。和中心时钟相差超过 24 小时回 `422 stale`。
 - **防重放**：中心记住每个 Key 用过的请求 iv，同一个 iv 再来回 `409 replay`。至少记 48 小时（`ts` 前后各放宽 24 小时，一个信封最长在这么久里都算「新鲜」）；只存在内存里，中心重启后清空，由 `ts` 的窗口兜底。
@@ -115,6 +118,37 @@ AAD   = 请求：接口路径，比如 "/api/v1/ingest"
 - 单条记录的 JSON 按 UTF-8 超过 48 MB 时，扩展把 `data` 换成 `{ "preview": data 的 JSON 文本的前 256K 个字符 }` 并标 `truncated: true`（中心单条上限 50 MB）。
 - `type` 外的字段都可以缺；服务端缺什么存空。
 - 是谁（人员）不在记录里，服务端按 Key 认。
+- `type = script` 的 `at` 是这一版脚本的保存时间（1.11.0 起；之前的扩展填的是上报时间，晚几秒）：脚本同步按它挑最新的那版。
+
+## 脚本同步
+
+中心上的脚本就是上报来的 `script` 记录（脱敏的录制包）。一个人的一条脚本（按 `script.id`）存了很多版时，只给保存时间（记录的 `at`，没有就用收到时间）最新的那版；一样新的取后收到的。
+
+- **自己的**：同一个人（人员）名下各个 Key、各台电脑传的都算。
+- **别人的**：作者用 `scripts/share` 把这条「共享到团队」后，其他人才在列表里看得到、`scripts/get` 拿得到；取消共享后就拿不到了（已经收下的留在他们那里）。共享按「人员 + 脚本 id」记，只管自己名下的：别人传了同 id 的脚本不会被带出来。还没传上来的脚本也可以先共享（`exists: false`），传上来就出现。
+
+`/api/v1/scripts` 回应：
+
+```jsonc
+{
+  "ok": true, "person": "张三", "personId": 1,
+  "mine": [{ "personId": 1, "person": "张三", "id": "脚本 id", "name": "SHEIN 商品搜索", "version": "记录 id", "savedAt": 毫秒,
+             "platform": "shein", "store": "SHEIN 美国站", "size": 字节, "tooLarge": false, "shared": true,
+             "machine": "DESKTOP-01", "browser": { "label": "店铺B", "instanceId": "…" } }],   // machine、browser 只给本人
+  "team": [{ "personId": 2, "person": "李四", "id": "…", "name": "…", "version": "…", "savedAt": 毫秒, … }],
+  "sharedIds": ["自己共享到团队的脚本 id，含还没传上来的"]
+}
+```
+
+- `version` 是那一版记录的 `id`：扩展记下收的是哪一版，之后不一样了就提示「有更新」。
+- `tooLarge`：那一版太大，上报时只传了预览（`truncated: true`），同步不了。
+- 每个列表最多 5000 条。
+- 扩展开团队共享时，中心上没有这条、或者中心上的比本地旧（`savedAt` 更早），就马上补传一份。
+
+`/api/v1/scripts/get` 回应 `{ "ok": true, "script": { …列表里那些字段, "data": 录制包 } }`；拿不到（没有这条、没共享、太大、读不出来）时 `script` 是 `null`，`reason` 写原因，不算出错。
+参数类型不对（`person` 不是正整数、`id` 不是 1–256 个字的文字、`on` 不是布尔）回 `422 bad_request`。
+
+收进脚本库时，扩展按导入的录制包对待（和局域网接收一样）：中心只认得出是哪个 Key 传的，认不出录的时候在哪台电脑上。
 
 ## 平台规则
 

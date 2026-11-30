@@ -35,7 +35,7 @@ function seal(apiKey, obj, p) {
 // 中心的回应（含认证过的错误回应）：Key 不对、被改过、不是中心发的、不是这个接口、不是回给这次请求的都解不开，返回 null。
 // aad = 路径 + "\n" + 这次请求信封的 iv（server/PROTOCOL.md「信封」）
 const resAad = (p, reqBox) => `${p}\n${reqBox.iv}`;
-function open(apiKey, box, aad) {
+function open(apiKey, box, aad, maxOut = 16 * 1024 * 1024) {
   try {
     if (!box || box.v !== 1 || typeof box.iv !== 'string' || typeof box.data !== 'string') return null;
     const iv = Buffer.from(box.iv, 'base64');
@@ -44,8 +44,8 @@ function open(apiKey, box, aad) {
     const d = crypto.createDecipheriv('aes-256-gcm', keyOf(apiKey, 'res'), iv);
     d.setAAD(Buffer.from(aad, 'utf8'));
     d.setAuthTag(raw.subarray(raw.length - 16));
-    // 解压上限：回应本来就小，中心出了问题发来高压缩比的东西也撑不爆桥接
-    return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]), { maxOutputLength: 16 * 1024 * 1024 }).toString('utf8'));
+    // 解压上限：回应一般很小（取脚本的除外，调用的人给上限），中心出了问题发来高压缩比的东西也撑不爆桥接
+    return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]), { maxOutputLength: maxOut }).toString('utf8'));
   } catch (e) { return null; }
 }
 
@@ -59,7 +59,7 @@ function normUrl(u) {
 }
 const keyHint = (k) => (KEY_RE.test(k || '') ? `prk_${KEY_RE.exec(k)[1]}_…` : '');
 
-function postJson(base, p, text, timeoutMs) {
+function postJson(base, p, text, timeoutMs, maxResponse = MAX_RESPONSE, signal) {
   const u = new URL(p, base);
   const lib = u.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
@@ -68,7 +68,7 @@ function postJson(base, p, text, timeoutMs) {
       let size = 0;
       res.on('data', (c) => {
         size += c.length;
-        if (size > MAX_RESPONSE) return req.destroy(new Error('中心的回应太大（地址填的可能不是中心）'));
+        if (size > maxResponse) return req.destroy(new Error('中心的回应太大（地址填的可能不是中心）'));
         chunks.push(c);
       });
       res.on('end', () => {
@@ -79,6 +79,11 @@ function postJson(base, p, text, timeoutMs) {
       res.on('error', reject);
     });
     req.on('timeout', () => req.destroy(new Error('连中心超时')));
+    // 不等了（弹窗取消、整批到时限）：正在下载的这一条也断掉
+    if (signal) {
+      if (signal.aborted) req.destroy(new Error(String(signal.reason || '已取消')));
+      else signal.addEventListener('abort', () => req.destroy(new Error(String(signal.reason || '已取消'))), { once: true });
+    }
     req.on('error', (e) => reject(e.code === 'ECONNREFUSED' ? new Error('中心拒绝连接（地址、端口不对，或者中心没启动）')
       : e.code === 'EHOSTUNREACH' || e.code === 'ENETUNREACH' ? new Error('连不上中心（不在同一个网络？）') : e));
     req.end(text);
@@ -249,15 +254,16 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
   }
 
   // c：这一轮用的配置快照（地址、Key），发送途中改了配置也不会拿新 Key 发旧一轮的东西
-  async function call(p, body, timeoutMs = 60000, c = snapshot()) {
+  // limits：回应大小上限 { maxResponse, maxOut }，只有取脚本这种回应大的才给；signal：中途不等了就断开
+  async function call(p, body, timeoutMs = 60000, c = snapshot(), limits = {}) {
     if (!c.key) throw Object.assign(new Error('还没填 API Key'), { permanent: true });
     const box = seal(c.key, { ...body, ts: Date.now() }, p); // ts：中心按它拒收太旧的请求（防重放）
     const text = JSON.stringify(box);
     if (text.length > MAX_BODY) throw Object.assign(new Error('一次发的太多，超过中心能收的大小'), { tooLarge: true, sure: true });
-    const res = await postJson(c.url, p, text, timeoutMs);
+    const res = await postJson(c.url, p, text, timeoutMs, limits.maxResponse, limits.signal);
     const aad = resAad(p, box);
-    if (res.status !== 200) { const x = errorOf(res, c.key, aad); throw Object.assign(x.error, { permanent: x.permanent, tooLarge: x.tooLarge, sure: x.sure, badBatch: x.badBatch }); }
-    const msg = open(c.key, res.body, aad);
+    if (res.status !== 200) { const x = errorOf(res, c.key, aad); throw Object.assign(x.error, { status: res.status, permanent: x.permanent, tooLarge: x.tooLarge, sure: x.sure, badBatch: x.badBatch }); }
+    const msg = open(c.key, res.body, aad, limits.maxOut);
     if (!msg || msg.ok !== true) throw new Error('中心的回应解不开（地址填的可能不是中心）');
     return msg;
   }
@@ -434,6 +440,21 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     } catch (e) { return 0; }
   }
 
+  // 一问一答的请求（脚本同步）：不经发件箱，用现在的地址和 Key 发一次，出错原样抛给弹窗看。
+  // Key 被停用时顺带让发件箱也停发（和上报遇到时一样）
+  // c：配置快照，一批请求用同一份（中途改了中心地址、Key 也不会混着发）
+  async function request(p, body, { timeoutMs = 60000, maxResponse, maxOut, signal, c = snapshot() } = {}) {
+    const gen = cfgGen;
+    try {
+      return await call(p, body, timeoutMs, c, { maxResponse, maxOut, signal });
+    } catch (e) {
+      if (e.permanent && e.status === 401) failed(e, true, gen);
+      if (e.status === 404) throw new Error('中心不认这个接口：中心版本太旧（脚本同步要 1.2.0 以上，找管理员升级），或者地址填的不是中心');
+      if (e.badBatch) throw new Error(e.message.replace('中心不收这批记录', '中心不收这个请求'));
+      throw e;
+    }
+  }
+
   function status() {
     const c = loadConfig();
     const list = files();
@@ -463,7 +484,7 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     clearTimeout(timer);
   }
 
-  return { enqueue, flush, test, setConfig, status, start, stop };
+  return { enqueue, flush, test, setConfig, status, start, stop, request, snapshot };
 }
 
 module.exports = { createReporter, seal, open, normUrl, KEY_RE, DEFAULT_URL };

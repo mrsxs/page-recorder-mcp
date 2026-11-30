@@ -1,4 +1,4 @@
-// 给桥接用的三个接口（PROTOCOL.md）：ping 认人、config 发平台规则、ingest 收记录。
+// 给桥接用的接口（PROTOCOL.md）：ping 认人、config 发平台规则、ingest 收记录，scripts* 是脚本同步（列表、取一条、共享到团队）。
 // 请求、回应都是信封，接口路径做 AAD。处理分两段：
 //   认证前（收包、看信封格式、按 kid 找 Key、AES-GCM 校验）：出错回明文 { error, message }，一律 400 bad_envelope，
 //     kid 不存在时拿假 Key 走完同样的流程，回应和 secret 不对时一模一样，没法用来试探哪些 kid 存在；
@@ -15,7 +15,8 @@ const { platformOf } = require('./platforms');
 const { HttpError, Aborted, sendJson, sendError, sendAndClose, readBody, clientIp } = require('./http');
 
 const gzip = promisify(zlib.gzip);
-const ROUTES = new Set(['/api/v1/ping', '/api/v1/config', '/api/v1/ingest']);
+const gunzip = promisify(zlib.gunzip);
+const ROUTES = new Set(['/api/v1/ping', '/api/v1/config', '/api/v1/ingest', '/api/v1/scripts', '/api/v1/scripts/get', '/api/v1/scripts/share']);
 const HOUR = 3600 * 1000;
 const MB = 1024 * 1024;
 
@@ -103,6 +104,47 @@ function createApi({ store, version, now, log, limits = {} }) {
     return { ok: true, accepted, duplicate, rejected };
   }
 
+  // ---- 脚本同步：自己各台电脑传的脚本互相拿，别人「共享到团队」的也能拿（PROTOCOL.md「脚本同步」） ----
+  const scriptId = (v) => {
+    if (typeof v !== 'string' || !v || v.length > 256) throw new HttpError(422, 'bad_request', '脚本 id 不对');
+    return v;
+  };
+  const scriptOf = (r, mine) => ({
+    person: r.person || '', personId: r.person_id, id: r.script_id, name: r.script_name, version: r.version, savedAt: r.saved_at,
+    platform: r.platform, store: r.store, size: r.size, tooLarge: !!r.truncated, shared: !!r.shared,
+    // 哪台电脑、哪个浏览器传的只给本人看：扩展拿它认出「这个浏览器自己传的」
+    ...(mine ? { machine: r.machine, browser: { label: r.browser_label, instanceId: r.browser_id } } : {}),
+  });
+  function scriptList(key) {
+    const { mine, team, sharedIds } = store.scriptLists(key.person_id);
+    return { ok: true, person: key.person, personId: key.person_id, mine: mine.map((r) => scriptOf(r, true)), team: team.map((r) => scriptOf(r, false)), sharedIds };
+  }
+  // 拿不到（没有、没共享、太大当时只传了预览）不算出错：回 script: null 和原因，桥接照原因提示
+  async function scriptGet(msg, key) {
+    const owner = msg.person;
+    if (!Number.isSafeInteger(owner) || owner <= 0) throw new HttpError(422, 'bad_request', 'person 要是人员 id');
+    const r = store.scriptFor(key.person_id, owner, scriptId(msg.id));
+    if (!r) return { ok: true, script: null, reason: '中心没有这条脚本，或者作者已经取消共享' };
+    if (r.truncated) return { ok: true, script: null, reason: '这条脚本太大，上报时只传了一部分，同步不了' };
+    const gz = store.body(r.n);
+    let rec = null;
+    // 存的时候单条最大 50 MB（协议定的），解压上限给宽一点
+    try { rec = gz && JSON.parse((await gunzip(gz, { maxOutputLength: 64 * 1024 * 1024 })).toString('utf8')); } catch (e) { rec = null; }
+    if (!rec || !rec.data || typeof rec.data !== 'object') return { ok: true, script: null, reason: '中心存的这条脚本读不出来' };
+    // 读包、解压要一会儿：这期间 Key 停用了、作者取消共享了，这次不给
+    const now = store.keyByKid(key.kid);
+    if (!now || now.revoked_at != null) throw new RevokedError('这个 Key 已经停用');
+    if (!store.scriptFor(key.person_id, owner, r.script_id)) return { ok: true, script: null, reason: '作者刚取消了共享' };
+    return { ok: true, script: { ...scriptOf(r, owner === key.person_id), data: rec.data } };
+  }
+  function scriptShare(msg, key) {
+    if (typeof msg.on !== 'boolean') throw new HttpError(422, 'bad_request', 'on 要是 true 或 false');
+    const id = scriptId(msg.id);
+    const out = store.setScriptShared(key.person_id, id, msg.on, key.kid);
+    log(`${key.person}（${key.kid}）${msg.on ? '共享到团队' : '取消团队共享'}：脚本 ${id}`);
+    return { ok: true, ...out };
+  }
+
   async function handle(req, res) {
     const path = req.url.split('?')[0];
     const refuse = (status, code, message, headers) => { req.resume(); return sendError(res, status, code, message, headers); };
@@ -173,6 +215,9 @@ function createApi({ store, version, now, log, limits = {} }) {
       let out;
       if (path === '/api/v1/ping') out = { ok: true, person: key.person, server: version };
       else if (path === '/api/v1/config') out = { ok: true, platforms: store.getPlatforms() };
+      else if (path === '/api/v1/scripts') out = scriptList(key);
+      else if (path === '/api/v1/scripts/get') out = await scriptGet(msg, key);
+      else if (path === '/api/v1/scripts/share') out = scriptShare(msg, key);
       else out = await ingest(msg, key);
       msg = null;
       return await reply(200, out);

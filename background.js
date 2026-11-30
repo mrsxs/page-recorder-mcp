@@ -2338,6 +2338,15 @@ function bridgeRequest(event, params, timeoutMs = 15000) {
   });
 }
 let lanInfo = { on: false }; // 这台电脑的局域网同步：{ on, port, code, addresses, count }
+// 脚本同步（经中心）的请求：旧版桥接不认这些事件，不回应
+async function centerRequest(event, params, timeoutMs) {
+  try {
+    return await bridgeRequest(event, params, timeoutMs);
+  } catch (e) {
+    if (/桥接没有回应（/.test(e.message)) throw new Error('桥接没有回应：版本太旧，不支持经中心同步脚本（重启 AI 工具让桥接升级）');
+    throw e;
+  }
+}
 
 // ---------- 数据上报：运行结果、脚本、录制的原始请求交给本机桥接，桥接加密发给中心（server/PROTOCOL.md） ----------
 // 设置不放进 settings（settings 会跟着脚本存、导出）：reportCfg = { enabled, stores: { 平台 id: 店铺名 } }，
@@ -2454,7 +2463,8 @@ async function reportScriptSoon(id) {
 async function reportScriptNow(id) {
   const c = await load();
   const item = c.libIndex.some((x) => x.id === id) ? await getLibItem(c, id) : null;
-  const rec = item && (await buildRecord('script', item, { source: 'recording', data: packageOf(item) }));
+  // at 用这一版的保存时间：中心按它挑每条脚本最新的那版，扩展按它判断别的电脑上的是不是更新
+  const rec = item && (await buildRecord('script', item, { source: 'recording', data: packageOf(item), at: item.savedAt }));
   await withLock('rqScriptDue', async () => {
     const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
     if (!Object.hasOwn(due, id)) return;
@@ -2641,8 +2651,30 @@ function applySharedItem(c, raw, p) {
     await chrome.storage.local.set({ ['lib:' + id]: item, libIndex: c.libIndex });
     if (open) await persist(true);
     if (deleted) await forgetLibDeleted(id); // 删过的又收回来了：删除记录作废，不然备份那边会当它已删
+    if (fromLan) await dropScriptReport(id);
+    if (p.center) await rememberCenterVersion(id, p.center, item.savedAt);
     bridgeNotify('libraryChanged');
     return { ok: true, id, savedAt: item.savedAt };
+  });
+}
+// 脚本 id 可能叫 __proto__：按普通属性写进去，不碰原型
+const setOwn = (o, k, v) => Object.defineProperty(o, k, { value: v, enumerable: true, configurable: true, writable: true });
+// 别处来的换掉了这里的这条：之前排着、还没报的那次（报的时候才读脚本内容）不报了，不然会把收来的内容当成自己的新版传上去
+async function dropScriptReport(id) {
+  await withLock('rqScriptDue', async () => {
+    const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
+    if (!Object.hasOwn(due, id)) return;
+    delete due[id];
+    await chrome.storage.local.set({ rqScriptDue: due });
+  });
+}
+// 经中心收下的：记着是哪个中心上谁的哪一版、收进来时这里的保存时间。弹窗按它提示「有更新」「这里改过」，补传时跳过没改过的
+async function rememberCenterVersion(id, center, localSavedAt) {
+  if (!center || typeof center !== 'object' || typeof center.url !== 'string' || !Number.isSafeInteger(center.personId) || typeof center.version !== 'string') return;
+  await withLock('centerRecv', async () => {
+    const cur = (await chrome.storage.local.get('centerRecv')).centerRecv || {};
+    setOwn(cur, id, { center: center.url.slice(0, 300), personId: center.personId, version: center.version.slice(0, 128), savedAt: Number(center.savedAt) || 0, localSavedAt });
+    await chrome.storage.local.set({ centerRecv: cur });
   });
 }
 function removeSharedItem(c, id, expectAt) {
@@ -3017,7 +3049,7 @@ async function handleMessage(msg, sender) {
       const rc = await reportCfg();
       const rqIndex = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
       const reportInfo = { enabled: rc.enabled, stores: rc.stores, off: rc.off, platforms: PR_PLATFORMS.list(rc.platforms), queued: rqIndex.length, queuedBytes: rqIndex.reduce((n, x) => n + x.size, 0), pushError: reportPushError, bridge: reportBridgeStatus };
-      return { report: reportInfo, state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
+      return { report: reportInfo, state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, centerShared: (await chrome.storage.local.get('centerShared')).centerShared || {}, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
     }
     case 'clear':
       c.events = [];
@@ -3261,6 +3293,59 @@ async function handleMessage(msg, sender) {
       const expect = Object.fromEntries(ids.map((id) => [id, (c.libIndex.find((x) => x.id === id) || {}).savedAt || 0]));
       if (msg.expect && typeof msg.expect === 'object') for (const id of ids) if (Number.isFinite(msg.expect[id])) expect[id] = msg.expect[id];
       return bridgeRequest('lanReceive', { addr: String(msg.addr || ''), code: String(msg.code || ''), ids, expect }, 5 * 60 * 1000);
+    }
+    case 'centerList': {
+      // 桥接连中心等 30 秒，这里多等一会儿：中心慢时报的是中心的原因，不是「桥接太旧」
+      const list = await centerRequest('centerScripts', {}, 40000);
+      // 团队共享的状态记下来（含还没传上去就先共享了的），脚本卡片的「⋯」按它显示；收过的记录里，脚本库里已经没有的清掉
+      const shared = Object.fromEntries((Array.isArray(list.sharedIds) ? list.sharedIds : list.mine.filter((x) => x.shared).map((x) => x.id)).map((id) => [id, true]));
+      const have = new Set(c.libIndex.map((x) => x.id));
+      const recv = await withLock('centerRecv', async () => {
+        const cur = (await chrome.storage.local.get('centerRecv')).centerRecv || {};
+        const next = Object.fromEntries(Object.entries(cur).filter(([id]) => have.has(id)));
+        await chrome.storage.local.set({ centerRecv: next, centerShared: shared });
+        return next;
+      });
+      return { list, instanceId: await ensureInstanceId(), recv };
+    }
+    case 'centerReceive': {
+      const items = (Array.isArray(msg.items) ? msg.items : []).filter((x) => x && Number.isSafeInteger(x.personId) && typeof x.id === 'string').slice(0, 2000).map((x) => ({ personId: x.personId, id: x.id }));
+      // 用户确认时这里每条的版本（没有 = 0）：桥接写入前核对，期间这里变过的不覆盖
+      const expect = Object.fromEntries(items.map((x) => [x.id, (c.libIndex.find((y) => y.id === x.id) || {}).savedAt || 0]));
+      if (msg.expect && typeof msg.expect === 'object') for (const x of items) if (Number.isFinite(msg.expect[x.id])) expect[x.id] = msg.expect[x.id];
+      // 收的是中心上的哪一版，桥接每收一条就随脚本交过来记下（sharedApply 的 center）
+      return centerRequest('centerReceive', { items, expect, ...(typeof msg.center === 'string' ? { center: msg.center } : {}) }, 5 * 60 * 1000);
+    }
+    case 'centerShare': {
+      const id = String(msg.id || '');
+      if (!c.libIndex.some((x) => x.id === id)) throw new Error('脚本库里没有这条脚本');
+      const on = msg.on === true;
+      const cfg = await reportCfg();
+      // 中心上的脚本就是上报来的：上报关着、这条设成不上报，共享了队友也拿不到
+      if (on && !cfg.enabled) throw new Error('要先在「设置 → 数据上报」打开上报开关，脚本才传得到中心');
+      if (on && isOff(cfg, id)) throw new Error('这条设成了不上报，传不到中心：先在「⋯」里点「恢复上报」');
+      const r = await centerRequest('centerShare', { id, on }, 40000);
+      await withLock('centerRecv', async () => {
+        const cur = (await chrome.storage.local.get('centerShared')).centerShared || {};
+        if (on) setOwn(cur, id, true); else delete cur[id];
+        await chrome.storage.local.set({ centerShared: cur });
+      });
+      // 中心还没有这条、或者中心上的比这里旧（上报关着时改过）：现在传一份。从中心收来以后没改过的不传（传了就是同样的内容又多一版）
+      const local = c.libIndex.find((x) => x.id === id);
+      const recv = (await chrome.storage.local.get('centerRecv')).centerRecv || {};
+      const rv = Object.hasOwn(recv, id) ? recv[id] : null;
+      const untouched = rv && local && local.savedAt === rv.localSavedAt;
+      const upload = on && !untouched && (!r.exists || (local && local.savedAt > (Number(r.savedAt) || 0)));
+      if (upload) await reportScriptSoon(id);
+      return { ...r, uploading: upload };
+    }
+    // 补传：上报打开之前存的、在别的地方改过没传上去的。设成不上报的不传
+    case 'centerUpload': {
+      const cfg = await reportCfg();
+      if (!cfg.enabled) throw new Error('要先在「设置 → 数据上报」打开上报开关');
+      const ids = [...new Set((Array.isArray(msg.ids) ? msg.ids : []).map(String))].filter((id) => c.libIndex.some((x) => x.id === id) && !isOff(cfg, id)).slice(0, 2000);
+      for (const id of ids) await reportScriptSoon(id);
+      return { queued: ids.length };
     }
     case 'libRestoreOffer':
       if (!bridgeConnected()) throw new Error('桥接没有连接，暂时不能恢复');
