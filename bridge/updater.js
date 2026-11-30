@@ -73,7 +73,15 @@ async function hubstudioRoots(home, platform = process.platform, env = process.e
   }
   return [...out];
 }
-// 资料里记着的这些扩展装在哪：已解压的记绝对路径；打包装的（crx：商店、HubStudio 这类指纹浏览器装的）记相对 <资料>/Extensions 的路径。
+// 紫鸟：每个店铺一个资料目录（<客户端数据目录>/userdata/chrome_<店铺>/Default），客户端数据目录是 Electron 的 userData。
+// 客户端里改过「账号临时缓存文件保存位置」的，设置按本机加密存着读不出来，靠 PR_BROWSER_DATA_DIRS（填 <选的目录>/userdata）或 trust
+function ziniaoRoots(home, platform = process.platform, env = process.env) {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (platform === 'win32') return [p.join(env.APPDATA || p.join(home, 'AppData', 'Roaming'), 'ziniaobrowser', 'userdata')];
+  if (platform === 'darwin') return [p.join(home, 'Library', 'Application Support', 'ziniaobrowser', 'userdata')];
+  return [];
+}
+// 资料里记着的这些扩展装在哪：已解压的记绝对路径；打包装的（crx：商店、HubStudio / 紫鸟这类指纹浏览器装的）记相对 <资料>/Extensions 的路径。
 // 异步一个个读，不卡住桥接；特别大的文件不读。
 // 资料目录可能是 <根>/<资料>/Preferences（Chrome），也可能直接就是一个资料（<根>/Preferences），
 // 或者指纹浏览器那样每个环境一个 --user-data-dir（<根>/<环境>/Default/Preferences）：三种都找
@@ -185,7 +193,7 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
   const installFailures = new Map();
   const lookups = new Map(); // 扩展 ID → { n: 找了几次没找到, next: 下次最早什么时候再找 }（资料文件可能还没写盘，隔一分钟再找，最多 3 次）
   const staleWarned = new Set(); // 提示过“装了但代码对不上”的扩展 ID：扩展每 30 秒重连一次，不反复提示
-  const allRoots = async () => browserRoots || [...browserDataRoots(home), ...await hubstudioRoots(home)];
+  const allRoots = async () => browserRoots || [...browserDataRoots(home), ...await hubstudioRoots(home), ...ziniaoRoots(home)];
   const stateFile = path.join(stateDir, 'update.json');
   const lockDir = path.join(stateDir, 'update.lock');
   const skillSource = path.join(root, 'skills', 'page-recorder', 'SKILL.md');
@@ -461,4 +469,4 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
   return { rememberExtensionDir, updateExtensions, updateSkills, extensionDir };
 }
 
-module.exports = { createUpdater, compareVersions, unpackedExtensionId, extensionIdOfKey, copyTree, browserDataRoots, hubstudioRoots, EXTENSION_FILES };
+module.exports = { createUpdater, compareVersions, unpackedExtensionId, extensionIdOfKey, copyTree, browserDataRoots, hubstudioRoots, ziniaoRoots, EXTENSION_FILES };
