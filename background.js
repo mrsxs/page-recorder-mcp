@@ -1,6 +1,6 @@
 // Service worker：录制状态与事件、脚本库、AI 解读接口、在浏览器中执行脚本、连接本地 AI 桥接服务。
-/* global PR_EXPORTER */
-importScripts('lib/runtime.js', 'lib/exporter.js');
+/* global PR_EXPORTER, PR_PLATFORMS */
+importScripts('lib/runtime.js', 'lib/exporter.js', 'lib/platforms.js');
 
 const DEFAULT_SETTINGS = {
   maskPasswords: true,   // 密码输入不保存明文
@@ -172,6 +172,7 @@ async function syncLibrary(c) {
   c.libIndex = [entry, ...c.libIndex.filter((x) => x.id !== item.id)];
   await chrome.storage.local.set({ ['lib:' + item.id]: item, libIndex: c.libIndex, state: c.state });
   bridgeNotify('libraryChanged');
+  await reportScriptSoon(item.id).catch((e) => console.warn('[上报] 记不下这条脚本：', e)); // 待报先落盘，后台被杀也能接着报
 }
 function libEntryOf(item) {
   const cnt = counts({ events: item.events });
@@ -561,6 +562,8 @@ async function stop(c) {
     setBadge(false);
     if (tabId != null) notifyTab(tabId, c, false);
     await syncLibrary(c); // 停止后自动存入脚本库
+    // 等原始请求写进上报队列再返回：停止后扩展更新、浏览器关掉也不丢（快照：停止后马上清空、重新录制也不影响）
+    await reportRequests({ state: { ...c.state }, events: c.events.slice(), aiDocs: c.aiDocs }).catch((e) => console.warn('[上报] 记不下这次录制的请求：', e));
   })().finally(() => { if (stopInFlight?.gen === gen) stopInFlight = null; });
   stopInFlight = { gen, promise };
   return promise;
@@ -2336,6 +2339,244 @@ function bridgeRequest(event, params, timeoutMs = 15000) {
 }
 let lanInfo = { on: false }; // 这台电脑的局域网同步：{ on, port, code, addresses, count }
 
+// ---------- 数据上报：运行结果、脚本、录制的原始请求交给本机桥接，桥接加密发给中心（server/PROTOCOL.md） ----------
+// 设置不放进 settings（settings 会跟着脚本存、导出）：reportCfg = { enabled, stores: { 平台 id: 店铺名 } }，
+// reportOff = { 脚本 id: true }（这条不上报），reportPlatforms = 中心下发的平台规则。
+// 记录先存在这里的队列（rq:<id> + rqIndex），桥接收下了才删：桥接没开、版本太旧都不丢，连上后补交
+const RQ_MAX_BYTES = 200 * 1024 * 1024; // 本地队列上限，满了丢最早的
+const RQ_RECORD_MAX = 48 * 1024 * 1024; // 单条再大只留预览：桥接 WebSocket 一条消息最多 64 MB
+const RQ_PUSH_BYTES = 16 * 1024 * 1024; // 一次交给桥接多少
+const RQ_PART_BYTES = 16 * 1024 * 1024; // 录制的原始请求按这个大小分成几条
+let reportCfgCache = null; // 这几个键只有这里写，写完清掉
+let reportCfgGen = 0; // 写一次加一：读到一半被改了，读出来的旧值不缓存
+const reportCfgDirty = () => { reportCfgCache = null; reportCfgGen++; };
+let reportPushError = ''; // 最近一次交给桥接失败的原因（弹窗显示）
+let reportBridgeStatus = null; // 桥接回的上报状态：{ url, keySet, person, queued, lastError, blocked, … }
+async function reportCfg() {
+  if (reportCfgCache) return reportCfgCache;
+  const gen = reportCfgGen;
+  const d = await chrome.storage.local.get(['reportCfg', 'reportOff', 'reportPlatforms']);
+  const cfg = d.reportCfg || {};
+  const v = { enabled: cfg.enabled === true, stores: cfg.stores && typeof cfg.stores === 'object' ? cfg.stores : {}, off: d.reportOff || {}, platforms: d.reportPlatforms || null };
+  if (gen === reportCfgGen) reportCfgCache = v;
+  return v;
+}
+const isOff = (cfg, id) => Object.hasOwn(cfg.off, id); // 脚本 id 可能叫 constructor 这类名字，不能直接取
+
+// 一条记录：item 是脚本（或正在录的这条），extra 是类型自己的字段（server/PROTOCOL.md「记录」）。上报没开、这条不上报时返回 null
+async function buildRecord(type, item, extra) {
+  const cfg = await reportCfg();
+  if (!cfg.enabled || !item || !item.id || isOff(cfg, item.id)) return null;
+  const url = (item.state && item.state.startUrl) || '';
+  const platform = PR_PLATFORMS.platformOf(url, cfg.platforms);
+  const c = await load();
+  const instanceId = await ensureInstanceId();
+  return {
+    id: crypto.randomUUID(), type, at: Date.now(),
+    browser: { label: String(c.settings.profileLabel || '').slice(0, 40), instanceId: instanceId || '' },
+    client: { extension: chrome.runtime.getManifest().version },
+    platform, store: (platform && Object.hasOwn(cfg.stores, platform) && cfg.stores[platform]) || '',
+    script: { id: item.id, name: item.name || defaultName({ state: item.state || {}, aiDocs: item.aiDocs }) },
+    url, ...extra,
+  };
+}
+// 这个浏览器资料的编号：平时第一次连桥接时生成；还没连过桥接就上报的，在这里先生成
+async function ensureInstanceId() {
+  let { instanceId } = await chrome.storage.local.get('instanceId');
+  if (!instanceId) { instanceId = uid(); await chrome.storage.local.set({ instanceId }); }
+  return instanceId;
+}
+// 桥接 WebSocket 一条消息按字节算上限，中文一个字 3 字节：大小都按 UTF-8 字节数算
+const bytesOf = (text) => new Blob([text]).size;
+// 几条记录和要一起写的进度（also）放在同一次 storage.set 里：后台被杀也不会只写了一半
+async function enqueueRecords(recs, also = {}) {
+  const items = [];
+  for (let rec of recs) {
+    let text = JSON.stringify(rec);
+    let size = bytesOf(text);
+    if (size > RQ_RECORD_MAX) {
+      rec = { ...rec, data: { preview: JSON.stringify(rec.data).slice(0, 256 * 1024) }, truncated: true };
+      text = JSON.stringify(rec);
+      size = bytesOf(text);
+    }
+    items.push({ rec, size });
+  }
+  await withLock('rq', async () => {
+    const idx = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
+    for (const x of items) idx.push({ id: x.rec.id, size: x.size, sid: (x.rec.script && x.rec.script.id) || '' });
+    let total = idx.reduce((n, x) => n + x.size, 0);
+    const drop = [];
+    while (total > RQ_MAX_BYTES && idx.length > 1) { const x = idx.shift(); total -= x.size; drop.push('rq:' + x.id); }
+    await chrome.storage.local.set({ ...Object.fromEntries(items.map((x) => ['rq:' + x.rec.id, x.rec])), rqIndex: idx, ...also });
+    if (drop.length) await chrome.storage.local.remove(drop);
+  });
+  if (items.length) reportFlushSoon();
+}
+async function report(type, item, extra) {
+  const rec = await buildRecord(type, item, extra);
+  if (rec) await enqueueRecords([rec]);
+}
+// 还没交给桥接的：关掉上报时全清（sid 不传），设成「这条不上报」时清这条脚本的
+async function reportDropQueued(sid) {
+  await withLock('rq', async () => {
+    const idx = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
+    const drop = idx.filter((x) => sid === undefined || x.sid === sid);
+    if (!drop.length) return;
+    await chrome.storage.local.set({ rqIndex: idx.filter((x) => !drop.includes(x)) });
+    await chrome.storage.local.remove(drop.map((x) => 'rq:' + x.id));
+  });
+}
+// 运行结束（成功、失败都报）：source = popup | ai | http
+// 调用方 await 它：先记下再回复，回复完后台可能马上被回收。记不下也不影响运行结果
+async function reportRun(item, { source, mode, api, params, t0, result, error }) {
+  const ok = !error && !(result && result.ok === false);
+  const err = error ? String((error && error.message) || error) : result && result.ok === false ? String(result.error || '运行失败') : '';
+  try {
+    await report('run', item, { source, mode, ...(api ? { api } : {}), params: params || {}, ok, ...(err ? { error: err } : {}), durationMs: Date.now() - t0, data: result === undefined ? null : result });
+  } catch (e) { console.warn('[上报] 记不下这次运行：', e); }
+}
+// 脚本：存进脚本库后等 5 秒没再改才报（编辑参数时会连着存好几次）。
+// 要报的先记在 rqScriptDue 里：这 5 秒里后台被杀、扩展更新，下次启动接着报
+const rqScriptTimers = new Map();
+function reportScriptTimer(id, at) {
+  clearTimeout(rqScriptTimers.get(id));
+  rqScriptTimers.set(id, setTimeout(() => { rqScriptTimers.delete(id); reportScriptNow(id).catch((e) => console.warn('[上报] 记不下这条脚本：', e)); }, Math.max(0, at - Date.now())));
+}
+async function reportScriptSoon(id) {
+  if (!(await reportCfg()).enabled) return;
+  const at = Date.now() + 5000;
+  await withLock('rqScriptDue', async () => {
+    const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
+    await chrome.storage.local.set({ rqScriptDue: { ...due, [id]: at } });
+  });
+  reportScriptTimer(id, at);
+}
+async function reportScriptNow(id) {
+  const c = await load();
+  const item = c.libIndex.some((x) => x.id === id) ? await getLibItem(c, id) : null;
+  const rec = item && (await buildRecord('script', item, { source: 'recording', data: packageOf(item) }));
+  await withLock('rqScriptDue', async () => {
+    const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
+    if (!Object.hasOwn(due, id)) return;
+    delete due[id];
+    // 记录和「报过了」一起写进去
+    if (rec) await enqueueRecords([rec], { rqScriptDue: due });
+    else await chrome.storage.local.set({ rqScriptDue: due });
+  });
+}
+async function reportScriptsPending() {
+  const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
+  for (const [id, at] of Object.entries(due)) reportScriptTimer(id, at);
+}
+// 停止录制时：这次录到的原始请求（继续录制再停时只报新的），太大分成几条。
+// 报过哪些按请求的 id 记（rqReqIds）：按时间记会漏掉开始得早、结束得晚、停止后才补记进来的请求
+const RQ_REQ_RECS = 50; // 记最近这么多条录制报过的请求
+async function reportRequests(c) {
+  const cfg = await reportCfg();
+  if (!cfg.enabled || !c.state.id || isOff(cfg, c.state.id)) return;
+  const seen = (await chrome.storage.local.get('rqReqIds')).rqReqIds || {};
+  const had = new Set(seen[c.state.id] || []);
+  const reqs = c.events.filter((e) => e.kind === 'request' && e.id && !had.has(e.id));
+  if (!reqs.length) return;
+  const item = { id: c.state.id, name: c.state.name || defaultName(c), state: c.state, aiDocs: c.aiDocs };
+  const parts = [[]];
+  let size = 0;
+  for (const e of reqs) {
+    const n = JSON.stringify(e).length;
+    if (parts[parts.length - 1].length && size + n > RQ_PART_BYTES) { parts.push([]); size = 0; }
+    parts[parts.length - 1].push(e);
+    size += n;
+  }
+  const recs = [];
+  for (let i = 0; i < parts.length; i++) {
+    const rec = await buildRecord('requests', item, { source: 'recording', data: { recordingId: c.state.id, part: i + 1, parts: parts.length, events: parts[i] } });
+    if (!rec) return;
+    recs.push(rec);
+  }
+  // 这条录制挪到最后（最近用过），只留最近 RQ_REQ_RECS 条
+  const { [c.state.id]: _old, ...rest } = seen;
+  const next = Object.fromEntries(Object.entries({ ...rest, [c.state.id]: [...had, ...reqs.map((e) => e.id)].slice(-20000) }).slice(-RQ_REQ_RECS));
+  await enqueueRecords(recs, { rqReqIds: next });
+}
+
+let rqTimer = null;
+let rqFlushing = null;
+let rqRetry = 0; // 交给桥接失败后的重试间隔
+let rqNoSupport = null; // { sock, until }：这个连接上的桥接没回应（多半太旧，不支持上报）：这段时间里不再问
+function reportFlushSoon(ms = 1500) {
+  clearTimeout(rqTimer);
+  rqTimer = setTimeout(() => { rqTimer = null; reportFlush().catch((e) => console.warn('[上报] 交给桥接失败：', e)); }, ms);
+}
+// 按顺序交给桥接，桥接收下（写进它的发件箱）才从这里删
+async function reportFlush() {
+  if (rqFlushing) return rqFlushing;
+  rqFlushing = (async () => {
+    while (bridgeConnected() && !(rqNoSupport && rqNoSupport.sock === ws && Date.now() < rqNoSupport.until)) {
+      const idx = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
+      if (!idx.length) { reportPushError = ''; return; }
+      const pick = [];
+      let bytes = 0;
+      for (const x of idx) {
+        if (pick.length && (bytes + x.size > RQ_PUSH_BYTES || pick.length >= 200)) break;
+        pick.push(x);
+        bytes += x.size;
+      }
+      const keys = pick.map((x) => 'rq:' + x.id);
+      const d = await chrome.storage.local.get(keys);
+      // 交出去之前再查一次：记下这些之后用户关了上报、或者把脚本设成了不上报，就不发了
+      const cfg = await reportCfg();
+      const records = cfg.enabled ? keys.map((k) => d[k]).filter((r) => r && !(r.script && isOff(cfg, r.script.id))) : [];
+      if (records.length) {
+        try {
+          await bridgeRequest('reportPush', { records }, 60000);
+          reportPushError = '';
+          rqRetry = 0;
+        } catch (e) {
+          if (/没有回应/.test(e.message)) {
+            rqNoSupport = { sock: ws, until: Date.now() + 10 * 60000 }; // 也可能只是桥接忙：10 分钟后再试
+            reportPushError = '桥接没有回应：版本太旧，不支持数据上报（重启 AI 工具让桥接升级）';
+          } else {
+            reportPushError = e.message;
+            rqRetry = rqRetry ? Math.min(30 * 60000, rqRetry * 2) : 30000;
+            reportFlushSoon(rqRetry);
+          }
+          return;
+        }
+      }
+      await withLock('rq', async () => {
+        const done = new Set(pick.map((x) => x.id));
+        const cur = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
+        await chrome.storage.local.set({ rqIndex: cur.filter((x) => !done.has(x.id)) });
+        await chrome.storage.local.remove(keys);
+      });
+    }
+  })().finally(() => { rqFlushing = null; });
+  return rqFlushing;
+}
+// 弹窗问桥接的上报状态、改中心地址和 Key、测试连接；顺手把中心下发的平台规则存下来
+async function reportBridge(op, msg) {
+  const ev = op === 'config' ? 'reportConfig' : op === 'test' ? 'reportTest' : 'reportStatus';
+  // API Key 只交给本机的桥接：设置里的桥接地址改成了别的电脑，WebSocket 是明文的
+  if (op === 'config' && msg.key) {
+    let host = '';
+    try { host = new URL(ws ? ws.url : cache.settings.bridgeUrl).hostname; } catch (e) { /* 下面报错 */ } // 按现在真在用的连接判断，不按设置里刚改的地址
+    if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\])$/.test(host)) throw new Error('桥接地址不是本机，API Key 不能经明文连接发过去。在本机运行桥接，地址用 ws://127.0.0.1:17321/ext');
+  }
+  const params = op === 'config' ? { url: msg.url, key: msg.key } : {};
+  let st;
+  try {
+    st = await bridgeRequest(ev, params, op === 'status' ? 10000 : 30000);
+  } catch (e) {
+    throw new Error(/没有回应/.test(e.message) ? '桥接没有回应：版本太旧，不支持数据上报（重启 AI 工具让桥接升级）' : e.message);
+  }
+  reportBridgeStatus = { ...st, at: Date.now() };
+  if (Array.isArray(st.platforms) && st.platforms.length) {
+    const prev = (await chrome.storage.local.get('reportPlatforms')).reportPlatforms;
+    if (JSON.stringify(prev) !== JSON.stringify(st.platforms)) { await chrome.storage.local.set({ reportPlatforms: st.platforms }); reportCfgDirty(); }
+  }
+  return reportBridgeStatus;
+}
+
 // ---------- 共享脚本：同一台电脑上别的环境共享的，桥接发来、或者让这里删掉 ----------
 let sharedInfo = { ready: false, shared: [], offers: [], notices: [] }; // 桥接每次同步时发来，弹窗显示
 const sharedParts = new Map(); // id → 分段收到的文字
@@ -2540,8 +2781,17 @@ async function bridgeHandle(method, p) {
       const item = await getLibItem(c, p.recording);
       return { name: item.name, script: buildItem(item).script };
     }
-    case 'run': return trackOp(async () => runRecording(await getLibItem(c, p.recording), p));
-    case 'call': return trackOp(async () => callApi(await getLibItem(c, p.recording), p.api, p.args, p));
+    case 'run':
+    case 'call': {
+      const item = await getLibItem(c, p.recording);
+      const tag = { source: p.source === 'http' ? 'http' : 'ai', mode: method === 'call' ? 'api' : p.mode || 'ui', api: method === 'call' ? String(p.api || '') : '', params: method === 'call' ? p.args : p.params, t0: Date.now() };
+      let result;
+      try {
+        result = await trackOp(async () => (method === 'call' ? callApi(item, p.api, p.args, p) : runRecording(item, p)));
+      } catch (e) { await reportRun(item, { ...tag, error: e }); throw e; }
+      await reportRun(item, { ...tag, result });
+      return result;
+    }
     case 'saveDocs': return saveDocsTo(c, p.recording, p.docs || {});
     case 'exportPackage': return packageOf(await getLibItem(c, p.recording));
     case 'importPackage': return importPackage(c, p.pkg);
@@ -2557,12 +2807,12 @@ function bridgeConnect() {
   const sock = ws;
   sock.onopen = async () => {
     // 实例 ID：每个 Chrome 用户资料里的扩展各有一个，桥接据此区分多个资料、替换同一资料的旧连接
-    let instanceId = (await chrome.storage.local.get('instanceId')).instanceId;
-    if (!instanceId) { instanceId = uid(); await chrome.storage.local.set({ instanceId }); }
+    const instanceId = await ensureInstanceId();
     if (ws !== sock || sock.readyState !== 1) return;
     // profile：多个浏览器资料都装了扩展时给桥接看的名字（设置里可以填，没填就空着，桥接按 instanceId 区分）
     const profile = String((cache && cache.settings.profileLabel) || '').slice(0, 40);
-    sock.send(JSON.stringify({ type: 'hello', version: chrome.runtime.getManifest().version, instanceId, profile, capabilities: ['librarySync', 'selfUpdate', 'sharedSync', 'lanSync'] }));
+    sock.send(JSON.stringify({ type: 'hello', version: chrome.runtime.getManifest().version, instanceId, profile, capabilities: ['librarySync', 'selfUpdate', 'sharedSync', 'lanSync', 'report'] }));
+    reportFlushSoon(3000); // 桥接没开时排着的上报，连上后补交
     clearInterval(wsKeep);
     wsKeep = setInterval(() => { if (ws === sock && sock.readyState === 1) sock.send(JSON.stringify({ type: 'ping' })); }, 20000);
     // 局域网同步开着（这次浏览器会话里打开过）：重连后再告诉桥接一次，桥接重启过也能接着开
@@ -2607,7 +2857,11 @@ function bridgeConnect() {
   sock.onerror = () => {};
 }
 chrome.alarms.create('bridge', { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'bridge') load().then(bridgeConnect); });
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name !== 'bridge') return;
+  load().then(bridgeConnect);
+  if (bridgeConnected() && !rqTimer) reportFlushSoon(0); // 交给桥接失败过、一直连着没重连的，也定期再试
+});
 
 // ======================= 消息 =======================
 const liveRequests = new Map();
@@ -2759,8 +3013,12 @@ async function handleMessage(msg, sender) {
       return { ok: true };
     }
     case 'stop': await stop(c); return { ok: true };
-    case 'getData':
-      return { state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
+    case 'getData': {
+      const rc = await reportCfg();
+      const rqIndex = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
+      const reportInfo = { enabled: rc.enabled, stores: rc.stores, off: rc.off, platforms: PR_PLATFORMS.list(rc.platforms), queued: rqIndex.length, queuedBytes: rqIndex.reduce((n, x) => n + x.size, 0), pushError: reportPushError, bridge: reportBridgeStatus };
+      return { report: reportInfo, state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
+    }
     case 'clear':
       c.events = [];
       c.apiOverrides = {};
@@ -3009,7 +3267,44 @@ async function handleMessage(msg, sender) {
       ws.send(JSON.stringify({ type: 'event', event: 'libraryRestore', owner: String(msg.owner || '') }));
       libraryOffers = libraryOffers.filter((x) => x.owner !== msg.owner);
       return { ok: true };
-    case 'libRun': return { result: await trackOp(async () => runRecording(await getLibItem(c, msg.id), { active: true, keepTab: true, params: msg.params || undefined, fresh: !!msg.fresh, newTab: !!msg.newTab, mode: msg.mode || 'ui' })) };
+    case 'libRun': {
+      const item = await getLibItem(c, msg.id);
+      const t0 = Date.now();
+      const tag = { source: 'popup', mode: msg.mode || 'ui', params: msg.params, t0 };
+      let result;
+      try {
+        result = await trackOp(async () => runRecording(item, { active: true, keepTab: true, params: msg.params || undefined, fresh: !!msg.fresh, newTab: !!msg.newTab, mode: msg.mode || 'ui' }));
+      } catch (e) { await reportRun(item, { ...tag, error: e }); throw e; }
+      await reportRun(item, { ...tag, result });
+      return { result };
+    }
+    // 开关、店铺表、不上报：读改写放在一个锁里，两个窗口同时改不会互相盖掉
+    case 'reportSet': return withLock('reportCfg', async () => {
+      const cfg = (await chrome.storage.local.get('reportCfg')).reportCfg || {};
+      const next = { enabled: msg.enabled === undefined ? cfg.enabled === true : msg.enabled === true, stores: { ...(cfg.stores || {}) } };
+      for (const [k, v] of Object.entries(msg.stores || {})) {
+        if (BAD_KEY(k) || !/^[\w.-]{1,40}$/.test(k)) continue;
+        const name = String(v == null ? '' : v).trim().slice(0, 60);
+        if (name) next.stores[k] = name; else delete next.stores[k];
+      }
+      await chrome.storage.local.set({ reportCfg: next });
+      reportCfgDirty();
+      // 关掉上报：还没交给桥接的也不发了（已经交给桥接的由桥接照常发）
+      if (!next.enabled && cfg.enabled) { await reportDropQueued(); await chrome.storage.local.remove('rqScriptDue'); }
+      if (next.enabled) reportFlushSoon(0);
+      return { ok: true, cfg: next };
+    });
+    case 'reportOffSet': return withLock('reportCfg', async () => {
+      const off = (await chrome.storage.local.get('reportOff')).reportOff || {};
+      const id = String(msg.id || '');
+      if (!id || BAD_KEY(id)) throw new Error('缺少脚本 id');
+      if (msg.off) off[id] = true; else delete off[id];
+      await chrome.storage.local.set({ reportOff: off });
+      reportCfgDirty();
+      if (msg.off) await reportDropQueued(id);
+      return { ok: true };
+    });
+    case 'reportBridge': return { status: await reportBridge(msg.op, msg) };
     case 'bridgeReconnect': if (ws) ws.close(); ws = null; bridgeConnect(); await sleep(600); return { bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
     default:
       return { error: 'unknown message' };
@@ -3055,4 +3350,4 @@ chrome.runtime.onInstalled.addListener((d) => {
   if (d.reason === 'update') reinjectOpenTabs().catch(() => {});
 });
 
-load().then((c) => { setBadge(!!c.state.recording); setRecKeep(!!c.state.recording); setActionTitle(c); bridgeConnect(); });
+load().then((c) => { setBadge(!!c.state.recording); setRecKeep(!!c.state.recording); setActionTitle(c); bridgeConnect(); reportScriptsPending().catch(() => {}); });

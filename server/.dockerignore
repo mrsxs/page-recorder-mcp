@@ -1,0 +1,9 @@
+data/
+test/
+.env
+.env.*
+*.md
+docker-compose.yml
+Dockerfile
+.dockerignore
+.gitignore

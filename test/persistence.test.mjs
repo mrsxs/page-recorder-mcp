@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { createLibrary, syncBrowser, restoreOwner, CHUNK_CHARS } = require('../bridge/library.js');
-const { createUpdater, compareVersions, unpackedExtensionId, extensionIdOfKey, browserDataRoots, hubstudioRoots, EXTENSION_FILES } = require('../bridge/updater.js');
+const { createUpdater, compareVersions, unpackedExtensionId, extensionIdOfKey, browserDataRoots, hubstudioRoots, ziniaoRoots, EXTENSION_FILES } = require('../bridge/updater.js');
 const PR_EXPORTER = require('../lib/exporter.js');
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = (name) => realpathSync(mkdtempSync(join(tmpdir(), `pr-${name}-`)));
@@ -449,8 +449,14 @@ test('HubStudio 的缓存目录：默认的加上客户端设置里改过的（�
     assert.deepEqual(await hubstudioRoots('/home/a', 'linux', {}), []);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+test('紫鸟的店铺资料目录：客户端数据目录下的 userdata', () => {
+  assert.deepEqual(ziniaoRoots('/Users/a', 'darwin', {}), ['/Users/a/Library/Application Support/ziniaobrowser/userdata']);
+  assert.deepEqual(ziniaoRoots('C:\\Users\\a', 'win32', { APPDATA: 'D:\\Roaming' }), ['D:\\Roaming\\ziniaobrowser\\userdata']);
+  assert.deepEqual(ziniaoRoots('C:\\Users\\a', 'win32', {}), ['C:\\Users\\a\\AppData\\Roaming\\ziniaobrowser\\userdata']);
+  assert.deepEqual(ziniaoRoots('/home/a', 'linux', {}), []);
+});
 
-// 打包装的（pack 打的 crx 传进 HubStudio）：<缓存目录>/<环境>/Default/Extensions/<ID>/<版本>_0，资料里记相对路径。
+// 打包装的（pack 打的 crx 传进 HubStudio、紫鸟）：<缓存目录>/<环境>/Default/Extensions/<ID>/<版本>_0，资料里记相对路径。
 // 浏览器装的时候往 manifest 里写 key（键顺序也变了）、重新编码图标
 function packedInstall(f, { key = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey, idKey = key, version, env = 'chromium_1' } = {}) {
   writeFileSync(join(f.pkg, 'icons', 'icon16.png'), 'png from package');

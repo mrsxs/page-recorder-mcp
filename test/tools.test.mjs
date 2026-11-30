@@ -149,7 +149,7 @@ test('脚本库大：只列固定工具；search_apis 找到接口后用 call_ap
     // 结果少时直接带完整参数定义，关联输入参数的录制值换成真实值
     assert.match(r.apis[0].inputSchema.properties.keyword.description, /录制值: "a"（关联输入参数「关键词」/);
     const got = JSON.parse((await tool('call_api', { recording: r.apis[0].recording_id, api: r.apis[0].api, args: { page: '2' } })).text);
-    assert.deepEqual(got.got, { recording: 'rec3', api: 'GET /api/coupon/stats', args: { page: '2' } });
+    assert.deepEqual(got.got, { source: 'ai', recording: 'rec3', api: 'GET /api/coupon/stats', args: { page: '2' } }, '带上来源，扩展上报时分得清是 AI 调的');
 
     // 分页、长度上限
     r = JSON.parse((await tool('search_apis', { limit: 7 })).text);
@@ -165,7 +165,7 @@ test('脚本库大：只列固定工具；search_apis 找到接口后用 call_ap
 
     // 以前列出来过的工具名（客户端可能还留着）照旧能调
     const byName = JSON.parse((await tool('order_0__listOrder', { page: '3' })).text);
-    assert.deepEqual(byName.got, { recording: 'rec0', api: 'GET /api/order/list', args: { page: '3' } });
+    assert.deepEqual(byName.got, { source: 'ai', recording: 'rec0', api: 'GET /api/order/list', args: { page: '3' } });
   });
 });
 

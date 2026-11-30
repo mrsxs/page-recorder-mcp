@@ -17,6 +17,7 @@ const { createLibrary, syncBrowser, restoreOwner, sendItem } = require('./librar
 const { createShared, syncEnv, shareOn, shareOff } = require('./shared');
 const { createLanServer, lanRequest } = require('./lan');
 const { createUpdater, copyTree, EXTENSION_FILES } = require('./updater');
+const { createReporter } = require('./report');
 
 const ROOT = path.resolve(__dirname, '..'); // 扩展本体所在目录（npm 包根目录）
 let VERSION = '0.0.0';
@@ -42,7 +43,7 @@ if (argv[0] === '--help' || argv[0] === '-h') {
   page-recorder-mcp trust <扩展ID>    放行桥接没认的扩展（找不到安装目录时，比如装在指纹浏览器里的）
   page-recorder-mcp extension [目录] 生成浏览器扩展（默认 ~/page-recorder-extension），
                                     在 Chrome 的 chrome://extensions 里「加载已解压的扩展程序」选这个目录
-  page-recorder-mcp pack [目录]      打包成 .crx 和 .zip（默认放当前目录），给 HubStudio 等指纹浏览器「上传扩展」用；
+  page-recorder-mcp pack [目录]      打包成 .crx 和 .zip（默认放当前目录），给 HubStudio、紫鸟等指纹浏览器「上传扩展」用；
                                     crx 用 ~/.page-recorder/extension-key.pem 签名（--key <私钥文件> 换一个），扩展 ID 固定
 
 选项（也可以用环境变量）：
@@ -117,7 +118,7 @@ if (argv[0] === 'trust') {
   process.exit(0);
 }
 if (argv[0] === 'pack') {
-  // HubStudio 等指纹浏览器「上传扩展」用的安装包。crx 的扩展 ID 由私钥定，这里打包的就是用户自己要装的，直接放行
+  // HubStudio、紫鸟等指纹浏览器「上传扩展」用的安装包。crx 的扩展 ID 由私钥定，这里打包的就是用户自己要装的，直接放行
   const dirArg = argv.slice(1).find((a, i, rest) => !a.startsWith('-') && !['--key', '--port'].includes(rest[i - 1]));
   const out = path.resolve(dirArg || process.cwd());
   const keyFile = flag('key') ? path.resolve(flag('key')) : path.join(STATE_DIR, 'extension-key.pem');
@@ -137,8 +138,10 @@ if (argv[0] === 'pack') {
   try { writeTrusted([r.id]); } catch (e) { trusted = `放行失败（${e.message}），装好后运行 page-recorder-mcp trust ${r.id}`; }
   process.stdout.write(`Page Recorder 扩展 ${VERSION} 已打包：
   ${r.crx}
-    HubStudio：环境列表 →「扩展管理」→「团队扩展」→ 上传扩展，安装文件选它。装上后扩展 ID 是 ${r.id}，${trusted}。
-    环境的「端口扫描保护」下面要填允许端口 ${bridgePort}，否则扩展连不上本机桥接；改完重启环境
+    装上后扩展 ID 是 ${r.id}，${trusted}。
+    HubStudio：环境列表 →「扩展管理」→「团队扩展」→ 上传扩展，安装文件选它。
+      环境的「端口扫描保护」下面要填允许端口 ${bridgePort}，否则扩展连不上本机桥接；改完重启环境
+    紫鸟等其他指纹浏览器：在它的插件（扩展）管理里上传它
   ${r.zip}
     只收 zip 的地方用（那边重新签名的话扩展 ID 会变，连不上桥接时按扩展弹窗里显示的 ID 运行 page-recorder-mcp trust <ID>）
 签名私钥：${keyFile}
@@ -424,6 +427,8 @@ function onExtMessage(conn, text) {
     }
   } else if (m.type === 'event' && typeof m.event === 'string' && Object.hasOwn(LAN_EVENTS, m.event)) {
     replyTo(conn, m.req, () => LAN_EVENTS[m.event](conn, m));
+  } else if (m.type === 'event' && typeof m.event === 'string' && Object.hasOwn(REPORT_EVENTS, m.event)) {
+    replyTo(conn, m.req, () => REPORT_EVENTS[m.event](conn, m));
   } else if (m.type === 'event' && m.event === 'sharedReceive') {
     if (!Array.isArray(m.ids)) return;
     conn.sharedReceive = new Set([...(conn.sharedReceive || []), ...m.ids.filter((x) => typeof x === 'string').slice(0, 200)]);
@@ -871,6 +876,14 @@ async function runShareSet(conn, id, on) {
 // 开关只在开它的浏览器连着时有效：那个浏览器断开超过 LAN_GRACE_MS（关了浏览器）就关掉端口。
 // 扩展的后台偶尔重启会断开一下，重连后会把开关再发过来
 const lan = createLanServer({ shared, log });
+// ---------- 数据上报：扩展交来的记录落到发件箱，加密发给中心（只有连着扩展的主进程发） ----------
+const reporter = createReporter({ dir: STATE_DIR, version: VERSION, log });
+const REPORT_EVENTS = {
+  reportPush: (conn, m) => reporter.enqueue(m.records, { profile: conn.profile || '', instanceId: conn.instanceId || '' }),
+  reportStatus: () => reporter.status(),
+  reportConfig: (conn, m) => reporter.setConfig({ url: typeof m.url === 'string' ? m.url : undefined, key: typeof m.key === 'string' ? m.key : undefined }),
+  reportTest: async () => ({ ...reporter.status(), test: await reporter.test() }),
+};
 const LAN_GRACE_MS = Number(process.env.PR_LAN_GRACE_MS) || 60000;
 const LAN_PORT = Number(process.env.PR_LAN_PORT) || undefined; // 默认 17322，被占了往后找
 const LAN_RECEIVE_MAX = 500;
@@ -2028,9 +2041,9 @@ async function callTool(name, args, ctx) {
     }
     case 'run_recording': {
       const timeout = Number(args.timeout_ms) || 180000;
-      return aiResult(await extCall('run', { recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout }, timeout + 30000, browser), args);
+      return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout }, timeout + 30000, browser), args);
     }
-    case 'call_api': return callResult(await extCall('call', { recording: args.recording, api: args.api, args: args.args || {} }, 90000, browser), args);
+    case 'call_api': return callResult(await extCall('call', { source: 'ai', recording: args.recording, api: args.api, args: args.args || {} }, 90000, browser), args);
     case 'read_result': {
       const entry = savedResult(args.result_id);
       if (!entry) throw new Error(`result_id ${args.result_id || '（没给）'} 已经不在了：只留最近 ${RESULT_KEEP} 次、30 分钟内的结果，MCP 进程重启后清空（有的 AI 工具每条消息都重启一次，上一条消息的结果读不到）。请重新调用并直接带 result_path / result_fields 取要的部分；get_recording 也一样，如 result_path="apis[3]"`);
@@ -2093,9 +2106,9 @@ async function callTool(name, args, ctx) {
         const params = withoutResultArgs(rest, info.own);
         let startUrl;
         if (info.startArg) { startUrl = params.start_url; delete params.start_url; }
-        return aiResult(await extCall('run', { recording: info.recording, params, startUrl, timeout: 180000 }, 210000, target), args, info.own);
+        return aiResult(await extCall('run', { source: 'ai', recording: info.recording, params, startUrl, timeout: 180000 }, 210000, target), args, info.own);
       }
-      return callResult(await extCall('call', { recording: info.recording, api: info.api, args: withoutResultArgs(rest, info.own) }, 90000, target), args, info.own);
+      return callResult(await extCall('call', { source: 'ai', recording: info.recording, api: info.api, args: withoutResultArgs(rest, info.own) }, 90000, target), args, info.own);
     }
   }
 }
@@ -2340,14 +2353,14 @@ async function route(req, res) {
         const browser = browserOf(u, b);
         if (action === 'run') {
           const timeout = Math.max(1000, Math.min(900000, Number(b.timeout) || 180000));
-          const params = { recording, timeout };
+          const params = { source: 'http', recording, timeout };
           for (const key of ['params', 'apiParams', 'mode', 'newTab', 'fresh', 'keepTab', 'active', 'capture', 'realInput', 'startUrl']) {
             if (Object.hasOwn(b, key)) params[key] = b[key];
           }
           if (Object.hasOwn(b, 'start_url') && !Object.hasOwn(b, 'startUrl')) params.startUrl = b.start_url; // 和 MCP 工具一样的写法也认
           return sendJson(res, 200, { ok: true, data: await extCall('run', params, timeout + 30000, browser) });
         }
-        if (action === 'call') return sendJson(res, 200, { ok: true, data: await extCall('call', { recording, api: b.api, args: b.args || {}, params: b.params, apiParams: b.apiParams }, 90000, browser) });
+        if (action === 'call') return sendJson(res, 200, { ok: true, data: await extCall('call', { source: 'http', recording, api: b.api, args: b.args || {}, params: b.params, apiParams: b.apiParams }, 90000, browser) });
         if (action === 'docs') {
           let docs = b.docs;
           if (!docs) { docs = Object.assign({}, b); delete docs.browser; } // body 直接就是 docs 时，browser 不是说明的一部分
@@ -2425,6 +2438,7 @@ function listen() {
   server.listen(PORT, HOST, () => {
     isPrimary = true;
     markReady();
+    reporter.start(); // 上次没发完的接着发
     try {
       fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
       fs.writeFileSync(STATE_FILE, JSON.stringify({ pid: process.pid, version: VERSION, secret: SECRET }), { mode: 0o600 });
