@@ -70,8 +70,15 @@ CREATE INDEX IF NOT EXISTS records_type ON records(type, t);
 CREATE INDEX IF NOT EXISTS records_source ON records(source, t);
 CREATE INDEX IF NOT EXISTS records_script ON records(script_name, t);
 CREATE INDEX IF NOT EXISTS records_received ON records(type, received_at);
+CREATE INDEX IF NOT EXISTS records_scripts ON records(person_id, script_id, t) WHERE type = 'script';
 CREATE TABLE IF NOT EXISTS bodies (n INTEGER PRIMARY KEY, gz BLOB NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS record_fts USING fts5(text, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS script_shares (
+  person_id INTEGER NOT NULL REFERENCES persons(id),
+  script_id TEXT NOT NULL,
+  shared_at INTEGER NOT NULL,
+  PRIMARY KEY (person_id, script_id)
+);
 `;
 
 // t：客户端时间 at，缺了（或不合理）用收到时间。列表排序、按日期筛、按天统计都看它
@@ -453,6 +460,51 @@ function openStore(file, { now = Date.now } = {}) {
     return removed;
   }
 
+  // ---------- 脚本同步 ----------
+  // 脚本就是上报来的 script 记录（脱敏的录制包）：一个人的一条脚本（按脚本 id）可能存了很多版，取保存时间（t）最新的那版。
+  // 自己的都能拿；别人的要作者「共享到团队」过（script_shares 里有这个人 + 这条脚本）。
+  const SCRIPT_COLS = `r.n, r.id AS version, r.person_id, p.name AS person, r.script_id, r.script_name, r.t AS saved_at,
+    r.machine, r.browser_label, r.browser_id, r.platform, r.store, r.size, r.truncated,
+    EXISTS (SELECT 1 FROM script_shares s WHERE s.person_id = r.person_id AND s.script_id = r.script_id) AS shared`;
+  const latestOf = (inner) => `SELECT ${SCRIPT_COLS}
+    FROM (SELECT r.n, ROW_NUMBER() OVER (PARTITION BY r.person_id, r.script_id ORDER BY r.t DESC, r.n DESC) AS rn ${inner}) x
+    JOIN records r ON r.n = x.n LEFT JOIN persons p ON p.id = r.person_id
+    WHERE x.rn = 1 ORDER BY r.t DESC, r.n DESC LIMIT ?`;
+  const SCRIPT_LIST_MAX = 5000;
+  const sst = {
+    mine: db.prepare(latestOf("FROM records r WHERE r.type = 'script' AND r.script_id != '' AND r.person_id = ?")),
+    team: db.prepare(latestOf(`FROM records r JOIN script_shares s ON s.person_id = r.person_id AND s.script_id = r.script_id
+      WHERE r.type = 'script' AND r.script_id != '' AND r.person_id != ?`)),
+    latest: db.prepare(`SELECT ${SCRIPT_COLS} FROM records r LEFT JOIN persons p ON p.id = r.person_id
+      WHERE r.type = 'script' AND r.person_id = ? AND r.script_id = ? ORDER BY r.t DESC, r.n DESC LIMIT 1`),
+    isShared: db.prepare('SELECT 1 FROM script_shares WHERE person_id = ? AND script_id = ?'),
+    sharedIds: db.prepare('SELECT script_id FROM script_shares WHERE person_id = ? ORDER BY shared_at DESC LIMIT ?'),
+    share: db.prepare('INSERT OR IGNORE INTO script_shares (person_id, script_id, shared_at) VALUES (?, ?, ?)'),
+    unshare: db.prepare('DELETE FROM script_shares WHERE person_id = ? AND script_id = ?'),
+  };
+  // 自己名下的（各台电脑、各个浏览器传的）和别人共享到团队的，每条只给最新的那版；
+  // sharedIds：自己共享了的脚本 id（含还没传上来的），扩展按它显示「取消团队共享」
+  const scriptLists = (personId) => ({
+    mine: sst.mine.all(personId, SCRIPT_LIST_MAX), team: sst.team.all(personId, SCRIPT_LIST_MAX),
+    sharedIds: sst.sharedIds.all(personId, SCRIPT_LIST_MAX).map((r) => r.script_id),
+  });
+  // personId 这个人能不能拿 owner 的这条脚本：自己的，或者共享到团队了的。能拿就返回最新那版的元数据
+  function scriptFor(personId, owner, scriptId) {
+    if (owner !== personId && !sst.isShared.get(owner, scriptId)) return null;
+    return sst.latest.get(owner, scriptId) || null;
+  }
+  // 事务里再查一次 Key：停用发生在这个请求处理到一半时不改。savedAt：中心上最新那版的保存时间，扩展拿它判断要不要补传
+  function setScriptShared(personId, scriptId, on, kid) {
+    return tx(() => {
+      const k = st.keyRevoked.get(kid);
+      if (!k || k.revoked_at != null) throw new RevokedError('这个 Key 已经停用');
+      if (on) sst.share.run(personId, scriptId, now());
+      else sst.unshare.run(personId, scriptId);
+      const latest = sst.latest.get(personId, scriptId);
+      return { shared: !!on, exists: !!latest, savedAt: latest ? latest.saved_at : 0 };
+    });
+  }
+
   // 在线备份：VACUUM INTO 出一个完整、一致的副本（WAL 里还没并回主文件的也在里面）
   function backup(to) {
     db.prepare('VACUUM INTO ?').run(to);
@@ -462,6 +514,7 @@ function openStore(file, { now = Date.now } = {}) {
     file, createPerson, createKey, revokeKey, setKeyRole, keyByKid, touchKey, listPersons, personIdByName,
     hasRecord, insertRecords, listRecords, cursor, detail, body, nOf, options, stats,
     getPlatforms, setPlatforms, fillPlatforms, getRetention, setRetention, cleanup, backup,
+    scriptLists, scriptFor, setScriptShared,
     close: () => { closed = true; db.close(); },
   };
 }

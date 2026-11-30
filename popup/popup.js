@@ -765,6 +765,10 @@ $('#reportSave').onclick = async () => {
   if (r.error) return toast('保存失败：' + r.error);
   delete $('#reportUrl').dataset.dirty;
   $('#reportKey').value = '';
+  // 换了中心地址、Key：「中心」区块里的列表是旧的，作废，下次打开重新读
+  centerData = null;
+  centerError = '';
+  centerGen++;
   const t = r.status.test;
   toast(!t ? '已保存（还没填 API Key）' : t.ok ? `已保存，连上中心了：${t.person || '已认出这个 Key'}` : `已保存，但连不上中心：${t.error}`);
 };
@@ -1069,6 +1073,173 @@ $('#lanList').addEventListener('click', async (e) => {
   renderLanList();
 });
 const sharedOf = (id) => ((data.sharedInfo || {}).shared || []).find((x) => x.id === id);
+// ---------------- 经中心同步脚本 ----------------
+// 「我的」：自己各台电脑、各个浏览器传上去的；「团队共享」：别人在「⋯」里点了「共享到团队」的。中心上的脚本就是上报的，每条给最新的那版。
+// 收进来按导入的录制包对待；记着收的是中心上的哪一版（recv），中心有新版时提示「有更新」，这里改过的覆盖前先问
+let centerData = null; // { list: { center, person, personId, mine, team }, instanceId, recv }
+let centerBusy = false;
+let centerError = ''; // 打开区块时自动读取失败的原因：显示在区块里（不弹提示）
+let centerGen = 0; // 改一次中心地址、Key 加一：改之前发出去、之后才回来的列表不要
+// 收过的记录要是这个中心的才算（换过中心，旧中心的版本号对不上这里的）
+const centerRecvOf = (id) => (centerData && Object.hasOwn(centerData.recv, id) && centerData.recv[id].center === centerData.list.center ? centerData.recv[id] : null);
+// 一条中心脚本在这个浏览器里的情况：tag 显示的标签，btn 按钮（没有就不显示），ask 覆盖前要问（这里改过、或者不是从中心收的）
+function centerState(x, mine, lib) {
+  const local = lib.get(x.id);
+  const rv = centerRecvOf(x.id);
+  if (x.tooLarge) return { tag: '太大，同步不了' };
+  if (!local) return { btn: '接收', primary: true, fresh: true };
+  // 中心上最新的就是这个浏览器传的（收过别处的版本、这里又改了传上去的也是）：不是更新
+  if (mine && x.browser && x.browser.instanceId && x.browser.instanceId === centerData.instanceId) return { tag: '这个浏览器传的' };
+  if (rv && rv.personId === x.personId) {
+    const changed = local.savedAt !== rv.localSavedAt;
+    if (rv.version === x.version) return { tag: changed ? '已接收，这里改过' : '已是最新', btn: '再接收', ask: changed };
+    // 中心上的比收的那版还旧（新版被保留期清掉了）：不算更新，收之前要问
+    if (x.savedAt < rv.savedAt) return { tag: '中心上的比这里收的旧', btn: '接收旧版', ask: true };
+    return { tag: changed ? '有更新，这里也改过' : '有更新', hot: true, btn: '更新', primary: !changed, ask: changed, update: !changed };
+  }
+  if (mine) {
+    if (x.savedAt > local.savedAt) return { tag: '别处有更新的版本', hot: true, btn: '更新', ask: true };
+    return { tag: '这里已有', btn: '再接收', ask: true };
+  }
+  return { tag: '这里有同一条脚本', btn: '接收（覆盖）', ask: true };
+}
+// 这个浏览器里该传到中心还没传的：中心没有、或者这里的比中心新；从中心收来以后没改过的不算（不然收一次就又传一版回去）
+function centerPending() {
+  // 列表到了上限（5000 条）时不全，没列出来的不能当成中心上没有
+  if (!centerData || !data.report || !data.report.enabled || centerData.list.mine.length >= 5000) return [];
+  const onCenter = new Map(centerData.list.mine.map((x) => [x.id, x]));
+  return (data.libIndex || []).filter((l) => {
+    if (Object.hasOwn(data.report.off, l.id)) return false;
+    const rv = centerRecvOf(l.id);
+    if (rv && l.savedAt === rv.localSavedAt) return false;
+    const m = onCenter.get(l.id);
+    return !m || m.savedAt < l.savedAt;
+  });
+}
+function renderCenter() {
+  const st = data.report && data.report.bridge;
+  const ready = !!data.bridge && !(st && !st.keySet);
+  $('#centerFetch').disabled = !ready || centerBusy;
+  $('#centerFetch').textContent = centerData ? '刷新' : '从中心读取';
+  const info = $('#centerInfo');
+  if (!data.bridge) setHtml(info, '桥接没有连接：要先让 AI 工具（或终端里的 npx page-recorder-mcp）运行起来');
+  else if (st && !st.keySet) setHtml(info, '还没填中心地址和 API Key：在「设置 → 数据上报」里填好，就能和自己的其他电脑、同事同步脚本');
+  else {
+    setHtml(info, `${centerError ? `<div class="err">读取失败：${esc(centerError)}</div>` : ''}${centerData ? `以「${esc(centerData.list.person)}」的身份读取。` : ''}「我的」是你各台电脑、各个浏览器传到中心的脚本；「团队共享」是同事在脚本「⋯」里点了「共享到团队」的。`
+      + '<div class="hint">脚本是随数据上报传到中心的（上报开关要开着）。收进来按导入的录制包对待（部分要页面签名的接口用页面回放）；之后中心有新版会标「有更新」，点了才覆盖。</div>');
+  }
+  const pending = centerPending();
+  const up = $('#centerUpload');
+  up.hidden = !centerData || !pending.length;
+  up.textContent = `把这里的 ${pending.length} 条传上去`;
+  up.title = '上报打开之前存的、或者这里改过还没传的脚本。设成不上报的不传';
+  renderCenterList();
+}
+// 一键收的：没收过的、有更新且这里没改过的。几个同事共享了同一条（同 id）的不算，要逐条点选收谁的
+function centerEasy(list, mine, lib) {
+  const n = new Map();
+  for (const x of list) n.set(x.id, (n.get(x.id) || 0) + 1);
+  return list.filter((x) => { if (n.get(x.id) > 1) return false; const s = centerState(x, mine, lib); return s.fresh || s.update; });
+}
+function renderCenterList() {
+  const box = $('#centerList');
+  if (!centerData) return setHtml(box, '');
+  const lib = new Map((data.libIndex || []).map((x) => [x.id, x]));
+  const when = (t) => (t ? new Date(t).toLocaleString() : '');
+  const row = (x, mine) => {
+    const s = centerState(x, mine, lib);
+    const where = mine ? [x.machine, x.browser && x.browser.label].filter(Boolean).join(' · ') : '';
+    const sub = [where, when(x.savedAt), x.shared && mine ? '已共享到团队' : ''].filter(Boolean).join(' · ');
+    return `<div class="lanitem"><div class="li-main">「${esc(x.name)}」${s.tag ? `<span class="tag ${s.hot ? 'hot' : 'have'}">${esc(s.tag)}</span>` : ''}<small>${esc(sub)}</small></div>`
+      + (s.btn ? `<button data-center-get="${esc(`${x.personId}:${x.id}`)}" class="sm${s.primary ? ' primary' : ''}">${esc(s.btn)}</button>` : '') + '</div>';
+  };
+  const easy = (list, mine) => centerEasy(list, mine, lib);
+  const head = (title, list, mine) => {
+    const n = easy(list, mine).length;
+    return `<div class="lanitem head"><span>${esc(title)}</span>${n > 1 ? `<button data-center-all="${mine ? 'mine' : 'team'}" class="sm">收下新的和有更新的（${n}）</button>` : ''}</div>`;
+  };
+  const { mine, team } = centerData.list;
+  const byPerson = [...team].sort((a, b) => a.person.localeCompare(b.person, 'zh') || b.savedAt - a.savedAt);
+  let html = head(`我的（${mine.length}）`, mine, true) + (mine.length ? mine.map((x) => row(x, true)).join('') : '<div class="hint">中心上还没有你的脚本：打开数据上报后保存脚本，或者点上面的「传上去」</div>');
+  html += head(`团队共享（${team.length}）`, team, false);
+  let last = null;
+  for (const x of byPerson) {
+    if (x.person !== last) { html += `<div class="lanitem head"><span>${esc(x.person)}</span></div>`; last = x.person; }
+    html += row(x, false);
+  }
+  if (!team.length) html += '<div class="hint">还没有同事共享的脚本：在脚本卡片的「⋯」里点「共享到团队」</div>';
+  setHtml(box, html);
+}
+async function loadCenter(quiet) {
+  if (centerBusy) return; // 正在接收、正在读：不叠着来
+  centerBusy = true;
+  renderCenter();
+  const gen = centerGen;
+  const r = await send({ type: 'centerList' });
+  centerBusy = false;
+  if (gen !== centerGen) return renderCenter(); // 读的时候改了中心地址、Key：这份是旧的
+  if (!r || r.error) {
+    centerError = (r && r.error) || '后台没有响应';
+    if (!quiet) toast('读取失败：' + centerError);
+    renderCenter();
+    return;
+  }
+  centerError = '';
+  centerData = { list: r.list, instanceId: r.instanceId, recv: r.recv || {} };
+  // 和后台记的一样：中心给了 sharedIds（含还没传上去就先共享的）按它，没给按 mine 里的 shared
+  data.centerShared = Object.fromEntries((Array.isArray(r.list.sharedIds) ? r.list.sharedIds : r.list.mine.filter((x) => x.shared).map((x) => x.id)).map((id) => [id, true]));
+  renderCenter();
+}
+$('#centerBox').addEventListener('toggle', () => { if ($('#centerBox').open && !centerData && !centerBusy && !$('#centerFetch').disabled) loadCenter(true); });
+$('#centerFetch').onclick = () => loadCenter(false);
+$('#centerUpload').onclick = async () => {
+  if (centerBusy) return toast('正在接收或读取，等它完了再传');
+  const ids = centerPending().map((x) => x.id);
+  if (!ids.length) return;
+  const r = await send({ type: 'centerUpload', ids });
+  if (!r || r.error) return toast('传不上去：' + ((r && r.error) || '后台没有响应'));
+  toast(`${r.queued} 条脚本排进上报队列，几秒后传到中心；点「刷新」看结果`);
+};
+$('#centerList').addEventListener('click', async (e) => {
+  const b = e.target.closest('button');
+  if (!b || !centerData || centerBusy) return;
+  const lib = new Map((data.libIndex || []).map((x) => [x.id, x]));
+  const all = [...centerData.list.mine.map((x) => [x, true]), ...centerData.list.team.map((x) => [x, false])];
+  let pick;
+  if (b.dataset.centerAll) {
+    const mine = b.dataset.centerAll === 'mine';
+    const ok = new Set(centerEasy(all.filter(([, m]) => m === mine).map(([x]) => x), mine, lib));
+    pick = all.filter(([x, m]) => m === mine && ok.has(x));
+  } else {
+    pick = all.filter(([x]) => `${x.personId}:${x.id}` === b.dataset.centerGet);
+    const [x, m] = pick[0] || [];
+    if (!x) return;
+    const s = centerState(x, m, lib);
+    if (s.ask && !confirm(`这个浏览器里的「${lib.get(x.id).name}」会换成中心上${m ? '' : ` ${x.person} 的`}这一版，这里的改动会丢掉。\n\n确定？`)) return;
+  }
+  // 同一条脚本 id 只收一份（「我的」和「团队」里都有同 id 的，按点的那一条）
+  const seen = new Set();
+  // version：看到的是中心上哪一版，中心现在给的不是这一版就不收（刚更新、回退了），刷新了再看
+  const items = pick.map(([x]) => x).filter((x) => !seen.has(x.id) && seen.add(x.id)).map((x) => ({ personId: x.personId, id: x.id, version: x.version }));
+  if (!items.length) return;
+  // 这台电脑上和别的环境共享着的：覆盖后那些环境也跟着变成这一版（和局域网接收一样先说）
+  const sharedHere = items.filter((x) => lib.has(x.id) && sharedOf(x.id));
+  if (sharedHere.length && !confirm(`${sharedHere.slice(0, 5).map((x) => `「${lib.get(x.id).name}」`).join('、')}${sharedHere.length > 5 ? ` 等 ${sharedHere.length} 条` : ''}在这台电脑上和别的环境共享着，收下中心的版本后，那些环境也会跟着更新。\n\n确定？`)) return;
+  centerBusy = true;
+  b.disabled = true;
+  renderCenter();
+  const r = await send({ type: 'centerReceive', items, center: centerData.list.center, expect: Object.fromEntries(items.map((x) => [x.id, lib.has(x.id) ? lib.get(x.id).savedAt : 0])) });
+  b.disabled = false;
+  // 先把脚本库刷新完再放开（不然刚收进来的、还没拿到来源记录的会被算进「传上去」）
+  await refresh(true);
+  centerBusy = false;
+  renderLibrary();
+  // 重新读一遍列表和收过的版本，标签按收下的版本算
+  await loadCenter(true);
+  if (!r || r.error) return toast('接收失败：' + ((r && r.error) || '后台没有响应'));
+  const failed = r.failed || [];
+  toast(`已接收 ${(r.received || []).length} 条${failed.length ? `，${failed.length} 条失败：${[...new Set(failed.map((x) => x.error))].join('；')}` : ''}`);
+});
 // ---------------- 脚本分组 ----------------
 // 分组只记在这个浏览器里（chrome.storage 的 libGroups），不写进脚本：共享、局域网、录制包、桥接备份都不带分组，
 // 改分组也不会让一起用的环境当成脚本改了去同步。{ list: [{ id, name }], of: { 脚本 id: 分组 id }, closed: [收起的分组 id，未分组是 'none'] }
@@ -1162,6 +1333,12 @@ function cardMenu(anchor, x) {
       ? { label: '停止共享', desc: `这个环境不再跟着同步，脚本留在这里；别的环境照旧${sh.others.length ? ` · 现在与 ${sh.others.length} 个环境共享` : ''}`, run: () => libAction('unshare', x.id) }
       : { label: '共享', desc: '这台电脑上连着桥接的其他环境（浏览器资料、指纹浏览器）可以接收，之后哪边改了都会同步', run: () => libAction('share', x.id) });
   }
+  if (data.bridge) {
+    const team = Object.hasOwn(data.centerShared || {}, x.id);
+    items.push(team
+      ? { label: '取消团队共享', desc: '同事在中心看不到这条了；已经收下的留在他们那里', run: () => setTeamShare(x, false) }
+      : { label: '共享到团队', desc: '经中心给同事：他们在脚本库「中心」里能接收（按导入的对待）；你之后改了，他们那边会提示有更新', run: () => setTeamShare(x, true) });
+  }
   items.push({ label: '移动到分组', sub: [
     ...groups.list.map((g) => ({ label: (cur === g.id ? '✓ ' : '') + g.name, run: move(g.id) })),
     { label: (cur ? '' : '✓ ') + '未分组', run: move('') },
@@ -1176,6 +1353,14 @@ function cardMenu(anchor, x) {
   openMenu(anchor, items);
 }
 
+async function setTeamShare(x, on) {
+  const r = await send({ type: 'centerShare', id: x.id, on });
+  if (!r || r.error) return toast(`${on ? '共享' : '取消共享'}失败：${(r && r.error) || '后台没有响应'}`);
+  data.centerShared = Object.fromEntries(Object.entries(data.centerShared || {}).filter(([id]) => id !== x.id).concat(on ? [[x.id, true]] : []));
+  if (centerData) { const m = centerData.list.mine.find((y) => y.id === x.id); if (m) m.shared = on; }
+  toast(on ? `「${x.name}」已共享到团队${r.uploading ? '：脚本正在传到中心，传上去后同事就能看到' : ''}` : `「${x.name}」已取消团队共享`);
+  renderLibrary();
+}
 async function setReportOff(x, off) {
   const r = await send({ type: 'reportOffSet', id: x.id, off });
   if (!r || r.error) return toast('保存失败：' + ((r && r.error) || '后台没有响应'));
@@ -1190,6 +1375,7 @@ function renderLibrary() {
   renderShared();
   renderLan();
   renderLanList();
+  renderCenter();
   const list = data.libIndex || [];
   $('#libEmpty').hidden = list.length > 0;
   $('#cntLib').textContent = list.length || '';

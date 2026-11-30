@@ -14,10 +14,11 @@ const path = require('path');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 const { createLibrary, syncBrowser, restoreOwner, sendItem } = require('./library');
+const { centerText, centerList, centerItem } = require('./center');
 const { createShared, syncEnv, shareOn, shareOff } = require('./shared');
 const { createLanServer, lanRequest } = require('./lan');
 const { createUpdater, copyTree, EXTENSION_FILES } = require('./updater');
-const { createReporter } = require('./report');
+const { createReporter, KEY_RE } = require('./report');
 
 const ROOT = path.resolve(__dirname, '..'); // 扩展本体所在目录（npm 包根目录）
 let VERSION = '0.0.0';
@@ -230,6 +231,7 @@ function attachWs(socket, origin, head) {
     fragments = [];
     fragLen = 0;
     clearTimeout(conn.helloTimer);
+    if (conn.centerAbort) conn.centerAbort.ctrl.abort('浏览器连接断开了'); // 正在从中心下载的那一条不等了
     failPending(conn, '浏览器扩展连接已断开');
     if (conn.instanceId && instances.get(conn.instanceId) === conn) {
       instances.delete(conn.instanceId);
@@ -424,11 +426,14 @@ function onExtMessage(conn, text) {
     if (typeof m.req === 'string' && m.req.length <= 64) {
       conn.lanCancel = new Set([...(conn.lanCancel || []), m.req].slice(-20));
       if (conn.lanAbort && conn.lanAbort.req === m.req) conn.lanAbort.ctrl.abort(); // 正在下载的那一条也断掉
+      if (conn.centerAbort && conn.centerAbort.req === m.req) conn.centerAbort.ctrl.abort('已取消（弹窗不等了）');
     }
   } else if (m.type === 'event' && typeof m.event === 'string' && Object.hasOwn(LAN_EVENTS, m.event)) {
     replyTo(conn, m.req, () => LAN_EVENTS[m.event](conn, m));
   } else if (m.type === 'event' && typeof m.event === 'string' && Object.hasOwn(REPORT_EVENTS, m.event)) {
     replyTo(conn, m.req, () => REPORT_EVENTS[m.event](conn, m));
+  } else if (m.type === 'event' && typeof m.event === 'string' && Object.hasOwn(CENTER_EVENTS, m.event)) {
+    replyTo(conn, m.req, () => CENTER_EVENTS[m.event](conn, m));
   } else if (m.type === 'event' && m.event === 'sharedReceive') {
     if (!Array.isArray(m.ids)) return;
     conn.sharedReceive = new Set([...(conn.sharedReceive || []), ...m.ids.filter((x) => typeof x === 'string').slice(0, 200)]);
@@ -1005,6 +1010,86 @@ const LAN_EVENTS = {
     } finally {
       conn.lanReceiving = false;
       conn.lanAbort = null;
+      if (conn.lanCancel) conn.lanCancel.delete(m.req);
+    }
+    return out;
+  },
+};
+// ---------- 脚本同步（经中心）：自己各台电脑传上去的脚本互相收，别人「共享到团队」的也能收 ----------
+// 中心上的脚本就是上报的 script 记录（脱敏的录制包），每条取最新的那版。收进来复制一份进这个浏览器的脚本库，
+// 和局域网收的一样按导入的对待（中心只认得出是谁的 Key 传的，认不出录的时候是在哪台电脑上）；之后要更新再接收一次
+const MB = 1024 * 1024;
+const CENTER_RECEIVE_MAX = 200;
+// 认中心按「地址 + Key」：同一个地址换成别人的 Key，列表、收过的版本都不是一回事了（kid 是 Key 的公开部分）
+const centerIdOf = (c) => (c.key && KEY_RE.test(c.key) ? `${c.url}#${KEY_RE.exec(c.key)[1]}` : c.url);
+const CENTER_EVENTS = {
+  // center：这份列表是哪个中心的（地址）。扩展记的「收过哪一版」按它分开，换了中心不拿旧中心的版本来比
+  async centerScripts() {
+    const c = reporter.snapshot();
+    const r = await reporter.request('/api/v1/scripts', {}, { timeoutMs: 30000, maxResponse: 32 * MB, maxOut: 64 * MB, c });
+    // 中心没给 sharedIds（还没这个字段的版本）就不给，扩展按 mine 里的 shared 算
+    const sharedIds = Array.isArray(r.sharedIds) ? r.sharedIds.filter((x) => typeof x === 'string' && SHARE_ID_RE.test(x)).slice(0, 5000) : undefined;
+    return { center: centerIdOf(c), person: centerText(r.person, 60), personId: Number.isSafeInteger(r.personId) ? r.personId : 0, mine: centerList(r.mine, true), team: centerList(r.team, false), ...(sharedIds ? { sharedIds } : {}) };
+  },
+  async centerShare(conn, m) {
+    if (typeof m.id !== 'string' || !SHARE_ID_RE.test(m.id) || typeof m.on !== 'boolean') throw new Error('参数不对');
+    const c = reporter.snapshot();
+    const r = await reporter.request('/api/v1/scripts/share', { id: m.id, on: m.on }, { timeoutMs: 30000, c });
+    return { center: centerIdOf(c), shared: r.shared === true, exists: r.exists === true, savedAt: Number.isFinite(r.savedAt) ? r.savedAt : 0 };
+  },
+  // items: [{ personId, id, version? }]。expect：用户确认时这个浏览器里每条的 savedAt（没有 = 0），写入前核对，期间改过的不覆盖。
+  // version：用户看到的是中心上哪一版，中心现在给的不是这一版（刚更新过、回退了）就不收，让用户刷新了再看。
+  // center：弹窗看的列表是哪个中心（地址 + Key）的，和现在配的对不上（中途换了中心、换了 Key）就不收。整批用同一份配置。
+  // 每条收的是中心上谁的哪一版跟着脚本一起交给扩展记下（中途断了，已经收进去的也有记录）。
+  // 同一个浏览器一次只跑一批；整批有总时限，浏览器断开、弹窗不等了就停，正在下载的那一条也断掉；Key 被停用剩下的不再取
+  async centerReceive(conn, m) {
+    if (!canShare(conn)) throw new Error('这个扩展版本不支持接收');
+    if (conn.centerReceiving) throw new Error('上一批还在接收，等它完了再点');
+    const seen = new Set();
+    const all = (Array.isArray(m.items) ? m.items : []).filter((x) => x && Number.isSafeInteger(x.personId) && typeof x.id === 'string' && SHARE_ID_RE.test(x.id) && !seen.has(x.id) && seen.add(x.id));
+    const expect = m.expect && typeof m.expect === 'object' ? m.expect : {};
+    const c = reporter.snapshot();
+    const centerId = centerIdOf(c);
+    if (typeof m.center === 'string' && m.center !== centerId) throw new Error('中心地址或 API Key 刚改过，列表是旧的：请刷新后再接收');
+    const call = connCall(conn);
+    const out = { received: [], failed: all.slice(CENTER_RECEIVE_MAX).map((x) => ({ id: x.id, error: `一次最多接收 ${CENTER_RECEIVE_MAX} 条` })) };
+    const deadline = Date.now() + LAN_RECEIVE_MS;
+    const batch = all.slice(0, CENTER_RECEIVE_MAX);
+    const skipped = out.failed.length;
+    const progress = () => callConn(conn, 'bridgeProgress', { req: m.req, done: out.received.length + out.failed.length - skipped, total: batch.length, received: out.received.length }, 10000).catch(() => {});
+    const cancelled = () => !!(conn.lanCancel && conn.lanCancel.has(m.req));
+    const stop = () => (conn.dead ? '浏览器连接断开了' : cancelled() ? '已取消（弹窗不等了）' : Date.now() > deadline ? '这一批太久了，剩下的没接收' : '');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort('这一批太久了，剩下的没接收'), LAN_RECEIVE_MS);
+    progress();
+    conn.centerReceiving = true;
+    conn.centerAbort = { req: m.req, ctrl };
+    try {
+      for (const [i, x] of batch.entries()) {
+        const left = deadline - Date.now();
+        const why = left < 1000 ? '这一批太久了，剩下的没接收' : stop();
+        if (why) { out.failed.push(...batch.slice(i).map((y) => ({ id: y.id, error: why }))); break; }
+        try {
+          const want = Object.hasOwn(expect, x.id) && Number.isFinite(expect[x.id]) ? expect[x.id] : 0;
+          const r = await reporter.request('/api/v1/scripts/get', { person: x.personId, id: x.id }, { timeoutMs: Math.min(120000, left), maxResponse: 100 * MB, maxOut: 64 * MB, signal: ctrl.signal, c });
+          if (!r.script) throw new Error(centerText(r.reason, 200) || '中心没有这条脚本');
+          if (r.script.id !== x.id || r.script.personId !== x.personId) throw new Error('中心发来的不是这条脚本');
+          if (typeof x.version === 'string' && x.version && r.script.version !== x.version) throw new Error('中心上这条刚变过（更新或者回退了），没有收：请刷新后再看');
+          const center = { url: centerId, personId: x.personId, version: centerText(r.script.version, 128), savedAt: Number(r.script.savedAt) || 0 };
+          const res = await sendItem(call, 'sharedApply', x.id, centerItem(r.script, x.id), { expectAt: want, fromLan: true, center }, stop);
+          if (!res || !res.ok) throw new Error(res && res.busy ? '这个浏览器正在录制或编辑这条脚本' : '这个浏览器里的这条在你确认后变过，没有覆盖；刷新后重新接收');
+          out.received.push({ id: x.id, personId: x.personId, version: center.version, savedAt: center.savedAt, localSavedAt: Number(res.savedAt) || 0, center: centerId });
+        } catch (e) {
+          out.failed.push({ id: x.id, error: cancelled() ? '已取消（弹窗不等了）' : e.message });
+          // Key 被停用（中心认证过才这么说）：剩下的取也是被拒
+          if (e.permanent) { out.failed.push(...batch.slice(i + 1).map((y) => ({ id: y.id, error: e.message }))); break; }
+        }
+        if (!conn.dead && !cancelled()) progress();
+      }
+    } finally {
+      clearTimeout(timer);
+      conn.centerReceiving = false;
+      conn.centerAbort = null;
       if (conn.lanCancel) conn.lanCancel.delete(m.req);
     }
     return out;

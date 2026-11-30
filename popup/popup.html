@@ -91,6 +91,14 @@
         <b>脚本库为空</b>
         <p>录制并停止后会自动保存到这里。脚本库里的脚本可以被本地桥接服务调用：Claude Code、Accio 等 AI 工具通过 MCP / HTTP 直接执行并拿到结果。</p>
       </div>
+      <details id="centerBox" class="card lanbox">
+        <summary><svg viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>中心：和自己的其他电脑、同事同步脚本</summary>
+        <div class="lanbody">
+          <div id="centerInfo" class="laninfo"></div>
+          <div class="lanpeer"><button id="centerFetch" class="primary">从中心读取</button><span class="spacer"></span><button id="centerUpload" class="sm" hidden></button></div>
+          <div id="centerList"></div>
+        </div>
+      </details>
       <details id="lanBox" class="card lanbox">
         <summary><svg viewBox="0 0 24 24"><path d="M12 20h.01M2 8.82a15 15 0 0 1 20 0M5 12.86a10 10 0 0 1 14 0M8.5 16.43a5 5 0 0 1 7 0"/></svg>局域网：和另一台电脑传脚本</summary>
         <div class="lanbody">

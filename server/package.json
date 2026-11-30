@@ -1,6 +1,6 @@
 {
   "name": "page-recorder-report-center",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Page Recorder 数据上报中心：接收各台电脑桥接加密发来的数据，按人员、平台、店铺、日期、关键词筛选、查看、导出。零依赖。",
   "type": "commonjs",

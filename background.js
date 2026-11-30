@@ -2338,6 +2338,15 @@ function bridgeRequest(event, params, timeoutMs = 15000) {
   });
 }
 let lanInfo = { on: false }; // 这台电脑的局域网同步：{ on, port, code, addresses, count }
+// 脚本同步（经中心）的请求：旧版桥接不认这些事件，不回应
+async function centerRequest(event, params, timeoutMs) {
+  try {
+    return await bridgeRequest(event, params, timeoutMs);
+  } catch (e) {
+    if (/桥接没有回应（/.test(e.message)) throw new Error('桥接没有回应：版本太旧，不支持经中心同步脚本（重启 AI 工具让桥接升级）');
+    throw e;
+  }
+}
 
 // ---------- 数据上报：运行结果、脚本、录制的原始请求交给本机桥接，桥接加密发给中心（server/PROTOCOL.md） ----------
 // 设置不放进 settings（settings 会跟着脚本存、导出）：reportCfg = { enabled, stores: { 平台 id: 店铺名 } }，
@@ -2454,13 +2463,14 @@ async function reportScriptSoon(id) {
 async function reportScriptNow(id) {
   const c = await load();
   const item = c.libIndex.some((x) => x.id === id) ? await getLibItem(c, id) : null;
-  const rec = item && (await buildRecord('script', item, { source: 'recording', data: packageOf(item) }));
+  // at 用这一版的保存时间：中心按它挑每条脚本最新的那版，扩展按它判断别的电脑上的是不是更新
+  const rec = item && (await buildRecord('script', item, { source: 'recording', data: packageOf(item), at: item.savedAt }));
   await withLock('rqScriptDue', async () => {
     const due = (await chrome.storage.local.get('rqScriptDue')).rqScriptDue || {};
     if (!Object.hasOwn(due, id)) return;
     delete due[id];
-    // 记录和「报过了」一起写进去
-    if (rec) await enqueueRecords([rec], { rqScriptDue: due });
+    // 记录和「报过了」一起写进去。读到的已经是从中心收来、没改过的内容（读的时候刚好收完）：不是自己的新版，不报
+    if (rec && !(await receivedUntouched(c, id))) await enqueueRecords([rec], { rqScriptDue: due });
     else await chrome.storage.local.set({ rqScriptDue: due });
   });
 }
@@ -2595,9 +2605,14 @@ function applySharedItem(c, raw, p) {
   const copyId = typeof p.copyId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(p.copyId) ? p.copyId : '';
   if (copyName && !copyId) throw new Error('另存副本缺少 id');
   const id = copyName ? copyId : raw.id;
-  // 和给 AI 解读存说明的那条路一样按脚本排队，读改写不交错
-  return withLock('lib:' + id, async () => {
-    const deleted = ((await chrome.storage.local.get('libDeleted')).libDeleted || {})[id];
+  // 和给 AI 解读存说明的那条路一样按脚本排队，读改写不交错。
+  // 别的电脑、中心来的：撤掉这条排着的上报（报的时候才读内容，会把收来的当成自己的新版传上去）、记下是中心上谁的哪一版，
+  // 和脚本在同一次写存储里落盘。锁按 lib → rqScriptDue → centerRecv 的顺序拿（别处只单拿后两个，不会反过来等）
+  const center = validCenterVersion(p.center) ? p.center : null;
+  const extraLocks = (fn) => (fromLan || center ? () => withLock('rqScriptDue', () => withLock('centerRecv', fn)) : fn);
+  return withLock('lib:' + id, extraLocks(async () => {
+    const pre = await chrome.storage.local.get(['libDeleted', 'rqScriptDue', 'centerRecv']);
+    const deleted = (pre.libDeleted || {})[id];
     // 从这里到写存储前不 await：检查和改内存一气做完，之后进来的改动都基于新内容
     const cur = c.libIndex.find((x) => x.id === id);
     // 副本已经存过（同一次冲突重试）、或用户删掉了：不再存
@@ -2638,12 +2653,33 @@ function applySharedItem(c, raw, p) {
       c.apiOverrides = item.apiOverrides || {};
       c.aiDocs = item.aiDocs || {};
     }
-    await chrome.storage.local.set({ ['lib:' + id]: item, libIndex: c.libIndex });
+    const also = {};
+    if (fromLan && Object.hasOwn(pre.rqScriptDue || {}, id)) {
+      also.rqScriptDue = { ...pre.rqScriptDue };
+      delete also.rqScriptDue[id];
+    }
+    if (center) {
+      also.centerRecv = { ...(pre.centerRecv || {}) };
+      setOwn(also.centerRecv, id, { center: center.url.slice(0, 300), personId: center.personId, version: center.version.slice(0, 128), savedAt: Number(center.savedAt) || 0, localSavedAt: item.savedAt });
+    }
+    await chrome.storage.local.set({ ['lib:' + id]: item, libIndex: c.libIndex, ...also });
     if (open) await persist(true);
     if (deleted) await forgetLibDeleted(id); // 删过的又收回来了：删除记录作废，不然备份那边会当它已删
     bridgeNotify('libraryChanged');
     return { ok: true, id, savedAt: item.savedAt };
-  });
+  }));
+}
+// 脚本 id 可能叫 __proto__：按普通属性写进去，不碰原型
+const setOwn = (o, k, v) => Object.defineProperty(o, k, { value: v, enumerable: true, configurable: true, writable: true });
+// 经中心收下的一条是哪个中心（地址 + Key）上谁的哪一版：{ url, personId, version, savedAt }。
+// 记在 centerRecv 里（加上收进来时这里的保存时间），弹窗按它提示「有更新」「这里改过」，补传、共享时跳过收来后没改过的
+const validCenterVersion = (x) => !!x && typeof x === 'object' && typeof x.url === 'string' && Number.isSafeInteger(x.personId) && typeof x.version === 'string';
+// 这条是从中心（这个中心）收来、之后没改过的
+async function receivedUntouched(c, id, center) {
+  const recv = (await chrome.storage.local.get('centerRecv')).centerRecv || {};
+  const rv = Object.hasOwn(recv, id) ? recv[id] : null;
+  const local = c.libIndex.find((x) => x.id === id);
+  return !!(rv && local && local.savedAt === rv.localSavedAt && (center == null || rv.center === center));
 }
 function removeSharedItem(c, id, expectAt) {
   return withLock('lib:' + id, async () => {
@@ -3017,7 +3053,7 @@ async function handleMessage(msg, sender) {
       const rc = await reportCfg();
       const rqIndex = (await chrome.storage.local.get('rqIndex')).rqIndex || [];
       const reportInfo = { enabled: rc.enabled, stores: rc.stores, off: rc.off, platforms: PR_PLATFORMS.list(rc.platforms), queued: rqIndex.length, queuedBytes: rqIndex.reduce((n, x) => n + x.size, 0), pushError: reportPushError, bridge: reportBridgeStatus };
-      return { report: reportInfo, state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
+      return { report: reportInfo, state: c.state, events: c.events, settings: c.settings, apiOverrides: c.apiOverrides, aiDocs: c.aiDocs, aiStatus: c.aiStatus, counts: counts(c), libIndex: c.libIndex, libraryOffers, sharedInfo, lanInfo, centerShared: (await chrome.storage.local.get('centerShared')).centerShared || {}, lanPeer: (await chrome.storage.session.get('lanPeer').catch(() => ({}))).lanPeer || null, bridge: bridgeConnected(), bridgeRejected: bridgeConnected() ? '' : bridgeRejected };
     }
     case 'clear':
       c.events = [];
@@ -3261,6 +3297,60 @@ async function handleMessage(msg, sender) {
       const expect = Object.fromEntries(ids.map((id) => [id, (c.libIndex.find((x) => x.id === id) || {}).savedAt || 0]));
       if (msg.expect && typeof msg.expect === 'object') for (const id of ids) if (Number.isFinite(msg.expect[id])) expect[id] = msg.expect[id];
       return bridgeRequest('lanReceive', { addr: String(msg.addr || ''), code: String(msg.code || ''), ids, expect }, 5 * 60 * 1000);
+    }
+    case 'centerList': {
+      // 桥接连中心等 30 秒，这里多等一会儿：中心慢时报的是中心的原因，不是「桥接太旧」
+      const list = await centerRequest('centerScripts', {}, 40000);
+      // 团队共享的状态记下来（含还没传上去就先共享了的），脚本卡片的「⋯」按它显示；收过的记录里，脚本库里已经没有的清掉
+      const shared = Object.fromEntries((Array.isArray(list.sharedIds) ? list.sharedIds : list.mine.filter((x) => x.shared).map((x) => x.id)).map((id) => [id, true]));
+      const have = new Set(c.libIndex.map((x) => x.id));
+      const recv = await withLock('centerRecv', async () => {
+        const cur = (await chrome.storage.local.get('centerRecv')).centerRecv || {};
+        const next = Object.fromEntries(Object.entries(cur).filter(([id]) => have.has(id)));
+        await chrome.storage.local.set({ centerRecv: next, centerShared: shared });
+        return next;
+      });
+      return { list, instanceId: await ensureInstanceId(), recv };
+    }
+    case 'centerReceive': {
+      const items = (Array.isArray(msg.items) ? msg.items : []).filter((x) => x && Number.isSafeInteger(x.personId) && typeof x.id === 'string').slice(0, 2000).map((x) => ({ personId: x.personId, id: x.id, ...(typeof x.version === 'string' ? { version: x.version.slice(0, 128) } : {}) }));
+      // 用户确认时这里每条的版本（没有 = 0）：桥接写入前核对，期间这里变过的不覆盖
+      const expect = Object.fromEntries(items.map((x) => [x.id, (c.libIndex.find((y) => y.id === x.id) || {}).savedAt || 0]));
+      if (msg.expect && typeof msg.expect === 'object') for (const x of items) if (Number.isFinite(msg.expect[x.id])) expect[x.id] = msg.expect[x.id];
+      // 收的是中心上的哪一版，桥接每收一条就随脚本交过来记下（sharedApply 的 center）
+      return centerRequest('centerReceive', { items, expect, ...(typeof msg.center === 'string' ? { center: msg.center } : {}) }, 5 * 60 * 1000);
+    }
+    case 'centerShare': {
+      const id = String(msg.id || '');
+      if (!c.libIndex.some((x) => x.id === id)) throw new Error('脚本库里没有这条脚本');
+      const on = msg.on === true;
+      const cfg = await reportCfg();
+      // 中心上的脚本就是上报来的：上报关着、这条设成不上报，共享了队友也拿不到
+      if (on && !cfg.enabled) throw new Error('要先在「设置 → 数据上报」打开上报开关，脚本才传得到中心');
+      if (on && isOff(cfg, id)) throw new Error('这条设成了不上报，传不到中心：先在「⋯」里点「恢复上报」');
+      const r = await centerRequest('centerShare', { id, on }, 40000);
+      await withLock('centerRecv', async () => {
+        const cur = (await chrome.storage.local.get('centerShared')).centerShared || {};
+        if (on) setOwn(cur, id, true); else delete cur[id];
+        await chrome.storage.local.set({ centerShared: cur });
+      });
+      // 中心还没有这条、或者中心上的比这里旧（上报关着时改过）：现在传一份。从中心收来以后没改过的不传（传了就是同样的内容又多一版）
+      const local = c.libIndex.find((x) => x.id === id);
+      const untouched = await receivedUntouched(c, id, typeof r.center === 'string' ? r.center : undefined);
+      const upload = on && !untouched && (!r.exists || (local && local.savedAt > (Number(r.savedAt) || 0)));
+      if (upload) await reportScriptSoon(id);
+      return { ...r, uploading: upload };
+    }
+    // 补传：上报打开之前存的、在别的地方改过没传上去的。设成不上报的不传
+    case 'centerUpload': {
+      const cfg = await reportCfg();
+      if (!cfg.enabled) throw new Error('要先在「设置 → 数据上报」打开上报开关');
+      const ids = [];
+      for (const id of [...new Set((Array.isArray(msg.ids) ? msg.ids : []).map(String))].slice(0, 2000)) {
+        if (c.libIndex.some((x) => x.id === id) && !isOff(cfg, id) && !(await receivedUntouched(c, id))) ids.push(id);
+      }
+      for (const id of ids) await reportScriptSoon(id);
+      return { queued: ids.length };
     }
     case 'libRestoreOffer':
       if (!bridgeConnected()) throw new Error('桥接没有连接，暂时不能恢复');
