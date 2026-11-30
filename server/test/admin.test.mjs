@@ -27,7 +27,7 @@ test('没登录：管理接口一律 401（读的、改的、导出）', async (
     assert.equal(r.status, 401, p);
     assert.equal(r.json.error, 'unauthorized');
   }
-  const posts = ['/admin/api/persons', '/admin/api/persons/1/keys', '/admin/api/keys/abcdefghij/revoke', '/admin/api/settings/retention', '/admin/api/settings/platforms'];
+  const posts = ['/admin/api/persons', '/admin/api/persons/1/keys', '/admin/api/keys/abcdefghij/revoke', '/admin/api/keys/abcdefghij/role', '/admin/api/settings/retention', '/admin/api/settings/platforms'];
   for (const p of posts) assert.equal((await admin(c, 'POST', p, {}, { cookie: '' })).status, 401, p);
   // 瞎编的 cookie 也不行
   assert.equal((await admin(c, 'GET', '/admin/api/persons', undefined, { cookie: 'pr_admin=forged' })).status, 401);
@@ -59,6 +59,7 @@ test('登录后，改数据的请求缺 x-pr-admin 头 → 403，什么都没改
     ['/admin/api/keys/abcdefghij/revoke', {}],
     ['/admin/api/settings/retention', { run: 1, script: 1, requests: 1 }],
     ['/admin/api/settings/platforms', { platforms: [] }],
+    ['/admin/api/keys/abcdefghij/role', { role: 'admin' }],
     ['/admin/api/logout', {}],
   ];
   for (const [p, body] of cases) {

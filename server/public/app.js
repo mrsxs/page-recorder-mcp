@@ -123,7 +123,7 @@
     $('#records-total').textContent = '';
     $('#page-info').textContent = '';
     for (const id of ['#persons-list', '#stats-cards', '#stats-daily', '#stats-person', '#stats-platform', '#stats-store']) $(id).replaceChildren();
-    $('#platforms-text').value = '';
+    $('#platforms-list').replaceChildren();
     $('#login').hidden = false;
     $('#login-password').focus();
   }
@@ -364,22 +364,39 @@
         h('h3', null, p.name),
         h('span', { class: 'muted small' }, `${fmtNum(p.records)} 条记录 · ${active} 个在用的 Key · ${fmtTime(p.created_at)} 新建`),
         h('span', { class: 'spacer' }),
-        h('button', { class: 'btn small primary', type: 'button', onclick: () => issueKey(p) }, '发 Key')),
+        h('button', { class: 'btn small primary', type: 'button', onclick: () => issueKey(p, 'user') }, '发 Key'),
+        h('button', { class: 'btn small', type: 'button', title: '管理员 Key 在 AI 工具（MCP）里看得到所有人的数据，还能管人员、Key 和设置', onclick: () => issueKey(p, 'admin') }, '发管理员 Key')),
       p.keys.length
         ? h('table', { class: 'grid' },
-          h('thead', null, h('tr', null, h('th', null, 'Key'), h('th', null, '状态'), h('th', null, '创建时间'), h('th', null, '最后使用'), h('th', null, '最后来自'), h('th', null, ''))),
+          h('thead', null, h('tr', null, h('th', null, 'Key'), h('th', null, '权限'), h('th', null, '状态'), h('th', null, '创建时间'), h('th', null, '最后使用'), h('th', null, '最后来自'), h('th', null, ''))),
           h('tbody', null, p.keys.map((k) => keyRow(p, k))))
         : h('div', { class: 'none' }, '还没有 Key'));
   }
+  const ROLE_TIP = { user: 'AI 工具（MCP）里只看得到自己名下的数据', admin: 'AI 工具（MCP）里看得到所有人的数据，能管人员、Key 和设置' };
   function keyRow(p, k) {
     const revoked = k.revoked_at != null;
+    const isAdmin = k.role === 'admin';
     return h('tr', null,
       h('td', { class: 'kid' }, `prk_${k.kid}_…`),
+      h('td', { title: ROLE_TIP[k.role] || '' }, isAdmin ? h('span', { class: 'badge accent' }, '管理员') : h('span', { class: 'badge off' }, '普通')),
       h('td', null, revoked ? h('span', { class: 'badge off' }, `${fmtTime(k.revoked_at)} 停用`) : h('span', { class: 'badge ok' }, '在用')),
       h('td', null, fmtTime(k.created_at)),
       h('td', null, k.last_used_at ? fmtTime(k.last_used_at) : h('span', { class: 'muted' }, '还没用过')),
       h('td', null, k.last_ip || ''),
-      h('td', { class: 'num' }, revoked ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(p, k) }, '停用')));
+      h('td', { class: 'num' }, revoked ? null : [
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => setRole(p, k, isAdmin ? 'user' : 'admin') }, isAdmin ? '改成普通' : '设为管理员'),
+        h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(p, k) }, '停用')]));
+  }
+  async function setRole(p, k, role) {
+    const msg = role === 'admin'
+      ? `把「${p.name}」的 Key prk_${k.kid}_… 设为管理员？\n\n用它接 AI 工具（MCP）时，能看到所有人的数据，还能管人员、Key 和设置。`
+      : `把「${p.name}」的 Key prk_${k.kid}_… 改成普通？\n\n之后用它接 AI 工具时只看得到自己名下的数据。`;
+    if (!window.confirm(msg)) return;
+    try {
+      await api(`/admin/api/keys/${k.kid}/role`, { method: 'POST', body: { role } });
+      toast(role === 'admin' ? '已设为管理员 Key' : '已改成普通 Key');
+      loadPersons();
+    } catch (e) { report(e); }
   }
   $('#person-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -391,10 +408,11 @@
       loadPersons();
     } catch (ex) { report(ex); }
   });
-  async function issueKey(p) {
+  async function issueKey(p, role) {
+    if (role === 'admin' && !window.confirm(`给「${p.name}」发管理员 Key？\n\n用它接 AI 工具（MCP）时，能看到所有人的数据，还能管人员、Key 和设置。上报数据和普通 Key 一样。`)) return;
     let d;
-    try { d = await api(`/admin/api/persons/${p.id}/keys`, { method: 'POST' }); } catch (e) { report(e); return; }
-    $('#modal-title').textContent = `给「${p.name}」的新 Key`;
+    try { d = await api(`/admin/api/persons/${p.id}/keys`, { method: 'POST', body: { role } }); } catch (e) { report(e); return; }
+    $('#modal-title').textContent = `给「${p.name}」的新${d.role === 'admin' ? '管理员 ' : ' '}Key`;
     $('#modal-key').textContent = d.key;
     $('#modal').hidden = false;
     loadPersons();
@@ -505,15 +523,30 @@
   // ---------- 设置 ----------
 
   let defaultPlatforms = [];
+  let platforms = []; // 中心现在用的平台规则 [{ id, name, hosts }]
   async function loadSettings() {
     let d;
     try { d = await api('/admin/api/settings'); } catch (e) { report(e); return; }
     const el = $('#retention-form').elements;
     for (const t of ['run', 'script', 'requests']) el[t].value = d.retention[t];
     defaultPlatforms = d.defaultPlatforms;
-    $('#platforms-text').value = JSON.stringify(d.platforms, null, 2);
+    platforms = d.platforms;
     $('#platforms-error').textContent = '';
+    renderPlatforms();
+    renderMcp();
   }
+  // AI 工具（MCP）的接入说明：地址按现在打开后台用的地址拼
+  const mcpConfig = () => JSON.stringify({
+    mcpServers: { 'page-recorder-center': { type: 'http', url: `${location.origin}/mcp`, headers: { Authorization: 'Bearer <API Key>' } } },
+  }, null, 2);
+  function renderMcp() {
+    $('#mcp-url').textContent = `${location.origin}/mcp`;
+    $('#mcp-config').textContent = mcpConfig();
+  }
+  $('#mcp-copy').addEventListener('click', async () => {
+    const ok = await copyText(mcpConfig());
+    toast(ok ? '已复制，把 <API Key> 换成自己的 Key' : '复制失败，请手动选中复制', !ok);
+  });
   $('#retention-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const el = e.target.elements;
@@ -522,31 +555,161 @@
       toast('保留期已保存，下次清理（每小时一次）时生效');
     } catch (ex) { report(ex); }
   });
-  function parsePlatforms() {
-    try { return JSON.parse($('#platforms-text').value); } catch (e) { throw new Error(`JSON 格式不对：${e.message}`); }
+  // 填进来的域名：逗号、顿号、空格、换行隔开都行；粘的网址只取主机名；去掉开头的点和 www.（子域名本来就算）
+  const HOST_RE = /^[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$/;
+  // 先按空白、中文的逗号顿号分号拆；像网址的（带 / 或 :）不再按英文逗号分号拆，网址参数里常有逗号（和服务端 splitHosts 一样）
+  function splitHosts(text) {
+    const out = [];
+    for (const piece of String(text).split(/[\s，、；]+|[,;]+(?=[a-z][a-z0-9+.-]*:\/\/)/i)) {
+      if (!piece) continue;
+      if (/[/:]/.test(piece)) out.push(piece.replace(/[,;]+$/, ''));
+      else out.push(...piece.split(/[,;]+/));
+    }
+    return out;
   }
-  $('#platforms-format').addEventListener('click', () => {
-    try {
-      $('#platforms-text').value = JSON.stringify(parsePlatforms(), null, 2);
-      $('#platforms-error').textContent = '';
-    } catch (e) { $('#platforms-error').textContent = e.message; }
-  });
-  $('#platforms-default').addEventListener('click', () => {
-    if (!window.confirm('把编辑框换成默认规则？点「保存平台规则」后才生效。')) return;
-    $('#platforms-text').value = JSON.stringify(defaultPlatforms, null, 2);
-    $('#platforms-error').textContent = '';
-  });
-  $('#platforms-save').addEventListener('click', async () => {
+  function parseHosts(text) {
+    const out = [];
+    for (const raw of splitHosts(text)) {
+      if (!raw) continue;
+      let host = raw.toLowerCase();
+      if (/[/:?#]/.test(host)) {
+        try { host = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(host) ? host : `http://${host}`).hostname; } catch (e) { host = ''; }
+      }
+      host = host.replace(/^\.+/, '').replace(/^www\./, '');
+      if (!HOST_RE.test(host) || host.length > 253) throw new Error(`「${raw.slice(0, 80)}」不是域名，填 mabangerp.com 这样的，或者直接粘网址`);
+      if (!out.includes(host)) out.push(host);
+    }
+    if (!out.length) throw new Error('域名要填');
+    return out;
+  }
+  // hosts 里认得出这个域名的那个（一样，或者它是子域名）
+  const coveredBy = (host, hosts) => hosts.find((h0) => host === h0 || host.endsWith(`.${h0}`));
+  // 这个域名已经被哪个平台认走了：排在前面的规则先认，重复加了也没用
+  function hostOwner(host, list, exceptId) {
+    for (const p of list) {
+      if (p.id === exceptId) continue;
+      const x = coveredBy(host, p.hosts);
+      if (x) return { p, x };
+    }
+    return null;
+  }
+  // 和别的平台冲不冲突：已经被它认走，或者反过来会把它的子域名抢走（和服务端 lib/platforms.js 的 checkHosts 一样）
+  function checkHosts(hosts, list, exceptId) {
+    for (const host of hosts) {
+      const o = hostOwner(host, list, exceptId);
+      if (o) throw new Error(o.x === host ? `${host} 已经在「${o.p.name}」里了` : `${host} 已经会被「${o.p.name}」的 ${o.x} 认走了`);
+      for (const p of list) {
+        if (p.id === exceptId) continue;
+        const sub = p.hosts.find((h0) => h0.endsWith(`.${host}`));
+        if (sub) throw new Error(`${host} 会把「${p.name}」的 ${sub} 也认走：先从「${p.name}」里去掉它，或者换个更具体的域名`);
+      }
+    }
+  }
+  // 新平台的 id：名字是英文就用名字，不然用第一个域名的主体（mabangerp.com → mabangerp），重了加 -2、-3
+  function newPlatformId(name, host, list) {
+    const labels = host.split('.');
+    let main = labels.length > 1 ? labels[labels.length - 2] : labels[0];
+    if (labels.length > 2 && ['com', 'net', 'org', 'co', 'gov', 'edu', 'ac'].includes(main)) main = labels[labels.length - 3];
+    const fromName = name.toLowerCase().trim().replace(/\s+/g, '-');
+    let base = (/^[a-z0-9][a-z0-9_-]*$/.test(fromName) ? fromName : main.replace(/[^a-z0-9_-]/g, '')).slice(0, 28) || 'p';
+    if (!/^[a-z0-9]/.test(base)) base = `p${base}`.slice(0, 28);
+    let id = base;
+    for (let i = 2; list.some((p) => p.id === id); i++) id = `${base}-${i}`;
+    return id;
+  }
+  // 存整份规则：服务端再查一遍格式，存好后把之前没认出平台的记录补上，回补了几条
+  // 一次只存一份：连点时第二次基于旧的列表整份提交，会把第一次的改动冲掉
+  let platformsSaving = false;
+  async function savePlatforms(next, okMsg) {
     const err = $('#platforms-error');
+    if (platformsSaving) return false;
+    platformsSaving = true;
     err.textContent = '';
     try {
-      const d = await api('/admin/api/settings/platforms', { method: 'POST', body: { platforms: parsePlatforms() } });
-      $('#platforms-text').value = JSON.stringify(d.platforms, null, 2);
-      platformNames = Object.fromEntries(d.platforms.map((p) => [p.id, p.name]));
-      toast(`平台规则已保存（${d.platforms.length} 个平台），各台桥接下次取配置时用新的`);
+      const d = await api('/admin/api/settings/platforms', { method: 'POST', body: { platforms: next } });
+      platforms = d.platforms;
+      platformNames = Object.fromEntries(platforms.map((p) => [p.id, p.name]));
+      renderPlatforms();
+      toast(`${okMsg}${d.filled ? `，${fmtNum(d.filled)} 条之前没认出平台的记录补上了` : ''}`);
+      if (d.filled) loadOptions().catch(() => {}); // 筛选下拉里加上新认出的平台
+      return true;
     } catch (e) {
       if (e.status !== 401) err.textContent = e.message;
+      return false;
+    } finally {
+      platformsSaving = false;
     }
+  }
+  function renderPlatforms() {
+    const box = $('#platforms-list');
+    if (!platforms.length) { box.replaceChildren(h('div', { class: 'none muted' }, '还没有平台规则：记录都会显示成「（未识别）」')); return; }
+    box.replaceChildren(...platforms.map((p) => h('div', { class: 'platform' },
+      h('div', { class: 'platform-name' }, h('b', { title: p.name }, p.name), h('span', { class: 'kid' }, p.id)),
+      h('div', { class: 'platform-hosts' },
+        p.hosts.map((host) => h('span', { class: 'host-chip' }, host,
+          h('button', { class: 'chip-x', type: 'button', title: `去掉 ${host}`, 'aria-label': `去掉 ${host}`, onclick: () => removeHost(p, host) }, '×'))),
+        h('form', { class: 'host-add', onsubmit: (e) => { e.preventDefault(); addHostsTo(p, e.target.elements.host); } },
+          h('input', { name: 'host', maxlength: 4000, placeholder: '再加域名', 'aria-label': `给「${p.name}」加域名` }),
+          h('button', { class: 'btn small', type: 'submit' }, '加'))),
+      h('div', { class: 'platform-actions' },
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => renamePlatform(p) }, '改名'),
+        h('button', { class: 'btn small danger', type: 'button', onclick: () => deletePlatform(p) }, '删除')))));
+  }
+  const withHosts = (p, hosts) => platforms.map((x) => (x.id === p.id ? { ...x, hosts } : x));
+  async function addHostsTo(p, input) {
+    let hosts;
+    try {
+      hosts = parseHosts(input.value).filter((x) => !coveredBy(x, p.hosts));
+      checkHosts(hosts, platforms, p.id);
+    } catch (e) { $('#platforms-error').textContent = e.message; return; }
+    if (!hosts.length) { $('#platforms-error').textContent = `这些域名已经算在「${p.name}」里了（子域名也算）`; return; }
+    if (await savePlatforms(withHosts(p, [...p.hosts, ...hosts]), `「${p.name}」加上了 ${hosts.join('、')}`)) input.value = '';
+  }
+  async function removeHost(p, host) {
+    if (p.hosts.length === 1) return deletePlatform(p);
+    await savePlatforms(withHosts(p, p.hosts.filter((x) => x !== host)), `「${p.name}」去掉了 ${host}`);
+  }
+  async function renamePlatform(p) {
+    const name = window.prompt(`「${p.name}」改成什么名字？`, p.name);
+    if (name == null || !name.trim() || name.trim() === p.name) return;
+    if (platforms.some((x) => x.id !== p.id && x.name.toLowerCase() === name.trim().toLowerCase())) { $('#platforms-error').textContent = `已经有叫「${name.trim()}」的平台了`; return; }
+    await savePlatforms(platforms.map((x) => (x.id === p.id ? { ...x, name: name.trim() } : x)), `已改名为「${name.trim()}」`);
+  }
+  async function deletePlatform(p) {
+    if (!window.confirm(`删除平台「${p.name}」（${p.hosts.join('、')}）？\n\n以后这些网址的记录就认不出平台了；已经认成「${p.name}」的记录不变。`)) return;
+    await savePlatforms(platforms.filter((x) => x.id !== p.id), `已删除「${p.name}」`);
+  }
+  $('#platform-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const name = form.elements.name.value.trim();
+    let hosts;
+    try {
+      hosts = parseHosts(form.elements.hosts.value);
+      if (!name) throw new Error('平台名称要填');
+    } catch (ex) { $('#platforms-error').textContent = ex.message; return; }
+    // 同名的平台已经有了：域名加到它下面
+    const same = platforms.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    let next;
+    let msg;
+    try {
+      if (same) {
+        const more = hosts.filter((x) => !coveredBy(x, same.hosts));
+        checkHosts(more, platforms, same.id);
+        if (!more.length) throw new Error(`「${same.name}」已经有这些域名了`);
+        next = withHosts(same, [...same.hosts, ...more]);
+        msg = `「${same.name}」已经有了，把 ${more.join('、')} 加到它下面`;
+      } else {
+        checkHosts(hosts, platforms);
+        next = [...platforms, { id: newPlatformId(name, hosts[0], platforms), name, hosts }];
+        msg = `已添加平台「${name}」`;
+      }
+    } catch (ex) { $('#platforms-error').textContent = ex.message; return; }
+    if (await savePlatforms(next, msg)) form.reset();
+  });
+  $('#platforms-default').addEventListener('click', async () => {
+    if (!window.confirm('恢复成默认的平台规则？自己加的平台会被删掉（已经认出平台的记录不变）。')) return;
+    await savePlatforms(defaultPlatforms, '已恢复默认平台规则');
   });
 
   // ---------- 启动 ----------

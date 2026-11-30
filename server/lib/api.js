@@ -11,6 +11,7 @@ const { promisify } = require('util');
 const { keyOf, fakeKey, parseBox, decrypt, inflate, seal, EnvelopeError } = require('./envelope');
 const { normalize, searchText, MAX_RECORD } = require('./records');
 const { RevokedError } = require('./store');
+const { platformOf } = require('./platforms');
 const { HttpError, Aborted, sendJson, sendError, sendAndClose, readBody, clientIp } = require('./http');
 
 const gzip = promisify(zlib.gzip);
@@ -90,6 +91,10 @@ function createApi({ store, version, now, log, limits = {} }) {
       buf = null;
       todo.push({ id: r.id, meta: r.meta, size, gz, text: searchText(raw) });
     }
+    // 扩展没认出平台的（它用的规则是桥接隔几个小时才取一次的），按中心现在的规则从网址再认一次；只改元数据列，原样的记录不动。
+    // 紧挨着写库读规则（中间不让出）：后台刚存了新规则，这批就按新的认，补平台那一轮也不会漏掉它们
+    const rules = store.getPlatforms();
+    for (const it of todo) if (!it.meta.platform && it.meta.url) it.meta.platform = platformOf(it.meta.url, rules);
     const got = store.insertRecords(todo, { personId: key.person_id, kid: key.kid, receivedAt: now() });
     todo.length = 0;
     accepted.push(...got.inserted);

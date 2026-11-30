@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { startCenter, login, admin, personWithKey, send, ingest, post, rawRequest, sealReq, openRes, rec, centerNow, resAad } from './helpers.mjs';
 
 const { RevokedError } = createRequire(import.meta.url)('../lib/store.js');
+const { version: VERSION } = createRequire(import.meta.url)('../package.json');
 
 let c;
 let zhang;
@@ -28,7 +29,7 @@ test('ping：按 Key 认出人员，回服务端版本；回应用 res 密钥 + 
   const r = await send(c, PING, zhang.key);
   assert.equal(r.status, 200);
   assert.equal('kid' in r.json, false);
-  assert.deepEqual(r.msg, { ok: true, person: '张三', server: '1.0.0' });
+  assert.deepEqual(r.msg, { ok: true, person: '张三', server: VERSION });
   assert.throws(() => openRes(zhang.key, r.json, resAad(PING, r.box), 'req'));
   assert.throws(() => openRes(zhang.key, r.json, resAad('/api/v1/config', r.box)));
   assert.throws(() => openRes(zhang.key, r.json, PING), '回应绑定了这次请求的 iv：只用路径解不开');
