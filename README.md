@@ -200,6 +200,8 @@ stdio 方式第一次启动时会在后台起一个桥接服务，之后各个 A
 
 `skills/page-recorder/SKILL.md` 告诉 AI 怎么用这些工具：先看清接口的参数和返回，再在页面里改参数直接请求；直接请求被拒（要页面现算签名，返回 403）时让页面自己带签名发，并把结论写回接口说明。把 `skills/page-recorder` 文件夹复制到 WorkBuddy 的 `~/.workbuddy/skills/` 或 Claude Code 的 `~/.claude/skills/` 就能用，之后桥接会自动更新它。第一次接管时会把原文件备份到 `~/.page-recorder/skill-backups/`，之后你手动改过的不会被覆盖，符号链接也不会动。
 
+`skills/page-recorder-center/SKILL.md` 是查数据上报中心用的（中心的 MCP 工具，见 [server/MCP.md](server/MCP.md)）：怎么对上筛选值、分段读大记录、导出被截断了怎么办、哪些管理操作要先确认。没装本项目的同事也能直接拿：在线地址 `https://unpkg.com/page-recorder-mcp@latest/skills/page-recorder-center/SKILL.md`，存成 `~/.claude/skills/page-recorder-center/SKILL.md`（WorkBuddy 是 `~/.workbuddy/skills/page-recorder-center/SKILL.md`）。它不跟着桥接自动更新，有新版时重新下载。
+
 **只给 AI 用你需要的接口**：录制时会抓到很多接口，在「接口参数」页取消勾选不用的「AI 可调用」，MCP 里就只出现勾选的那几个工具。AI 调这些工具时，直接在开着的页面里发请求、拿结果，不操作页面。
 
 ### MCP 工具
@@ -251,6 +253,8 @@ REST 接口（`/api/recordings/…/run`、`/call`）照旧返回完整的原始�
 API Key 由管理员在中心后台发，每台电脑在任意一个浏览器的设置里填一次，存在桥接那边（`~/.page-recorder/report.json`）。这台电脑上所有浏览器、指纹浏览器环境上报的数据都算这个人的。店铺按「浏览器 × 平台」记：平台按脚本的网址自动认（SHEIN、Temu、1688、亚马逊等，中心可以改规则），每个平台在这个浏览器里填一次店铺名。脚本库里有平台还没填店铺时，会在脚本库顶上提示。单条脚本可以在卡片的「⋯」里设成「这条不上报」。
 
 数据经本机桥接发出：扩展先存在浏览器里，再交给桥接；桥接写进发件箱（`~/.page-recorder/outbox/`，默认上限 1 GB，`PR_REPORT_OUTBOX_MB` 可改），然后用 API Key 派生的密钥加密发给中心。指纹浏览器把局域网地址走环境代理，扩展直接连不到中心，所以要经过桥接。桥接没开、中心连不上时数据都不丢，恢复后按顺序补发，中心按记录编号去重。API Key 被停用、填错时桥接停发，等你改了配置再发。数据原样上报，可能带买家姓名、电话、地址，传输是加密的，中心那边要管好权限。协议见 [server/PROTOCOL.md](server/PROTOCOL.md)。
+
+中心还带一个 MCP 接口（`http://192.168.0.36:17330/mcp`，请求头带 `Authorization: Bearer <API Key>`），接上 AI 工具就能让它查记录、做汇总：普通 Key 只看得到自己名下的数据，管理员 Key 看全部，还能管人员、Key 和设置。配置在中心后台「设置 → AI 工具（MCP）」里复制，工具说明见 [server/MCP.md](server/MCP.md)。
 
 **桥接只认 Page Recorder 扩展**：本机装的任何扩展都连得上 `127.0.0.1:17321`，连上就能收到 AI 发来的参数（包括密码）、读写脚本库备份，所以桥接要核对是谁：每个连上来的扩展（第一个也一样），桥接都要找到它的安装目录才放行，认过的记下来，下次不再核对。认的目录有两种：`extension` 子命令生成的目录、默认目录 `~/page-recorder-extension` 这类桥接自己管的目录；或者浏览器资料里登记的已解压扩展目录，但里面的扩展文件要和当前版本逐个一样（照抄名字、改了代码的过不了）。按 crx 装的（`pack` 打的包传进 HubStudio、紫鸟）也一样核对：浏览器安装时会往 `manifest.json` 里写公钥、重新编码图标，所以 manifest 只许多出公钥（版本号不比），公钥算出来的 ID 要对得上，图标不比，代码文件逐个一样；打包的那台电脑在打包时就放行了这个 ID。指纹浏览器这类自定义资料目录找不到时，扩展弹窗的桥接状态会显示它的 ID，确认是自己装的就在终端运行 `npx page-recorder-mcp trust <扩展ID>` 放行（或者把资料目录写进环境变量 `PR_BROWSER_DATA_DIRS`）。启动参数里给了 `--extension-id`，或者设了 `--token`，就按那个来，不做这项核对。
 
