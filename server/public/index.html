@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>数据上报中心</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div class="login-mark" aria-hidden="true"></div>
+    <h1>数据上报中心</h1>
+    <p class="muted">Page Recorder 采集数据管理后台</p>
+    <label class="field">
+      <span>管理员密码</span>
+      <input type="password" id="login-password" autocomplete="current-password" required>
+    </label>
+    <p class="form-error" id="login-error" role="alert"></p>
+    <button class="btn primary block" type="submit">登录</button>
+  </form>
+</div>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span>数据上报中心</div>
+    <nav class="tabs" aria-label="页面">
+      <a href="#records" data-tab="records">记录</a>
+      <a href="#persons" data-tab="persons">人员与 Key</a>
+      <a href="#stats" data-tab="stats">统计</a>
+      <a href="#settings" data-tab="settings">设置</a>
+    </nav>
+    <button id="logout" class="btn ghost small" type="button">退出登录</button>
+  </header>
+
+  <main class="main">
+    <!-- 记录 -->
+    <section id="tab-records" class="tab" hidden>
+      <form id="filters" class="filters">
+        <label class="field"><span>人员</span><select name="person"></select></label>
+        <label class="field"><span>平台</span><select name="platform"></select></label>
+        <label class="field"><span>店铺</span><select name="store"></select></label>
+        <label class="field"><span>类型</span>
+          <select name="type">
+            <option value="">全部</option>
+            <option value="run">运行结果</option>
+            <option value="script">录制包</option>
+            <option value="requests">请求记录</option>
+          </select>
+        </label>
+        <label class="field"><span>来源</span><select name="source"></select></label>
+        <label class="field"><span>脚本</span><select name="script"></select></label>
+        <label class="field"><span>结果</span>
+          <select name="ok">
+            <option value="">全部</option>
+            <option value="1">成功</option>
+            <option value="0">失败</option>
+          </select>
+        </label>
+        <label class="field"><span>开始日期</span><input type="date" name="from"></label>
+        <label class="field"><span>结束日期</span><input type="date" name="to"></label>
+        <label class="field grow"><span>关键词</span><input type="search" name="q" maxlength="200" placeholder="在数据、参数、脚本名、错误里找；空格分开多个词"></label>
+        <div class="filter-actions">
+          <button type="submit" class="btn primary">查询</button>
+          <button type="button" class="btn" id="filters-reset">重置</button>
+          <span class="sep" aria-hidden="true"></span>
+          <button type="button" class="btn" id="export-json" title="按当前筛选导出，包含完整数据">导出 JSON</button>
+          <button type="button" class="btn" id="export-csv" title="按当前筛选导出，只有元数据列">导出 CSV</button>
+        </div>
+      </form>
+      <p class="hint" id="keyword-hint" hidden>关键词不到 3 个字，要逐条比对，数据多时会慢一些。</p>
+
+      <div class="table-card">
+        <table class="grid">
+          <thead>
+            <tr>
+              <th class="col-time">时间</th>
+              <th>人员</th>
+              <th>平台</th>
+              <th>店铺</th>
+              <th>类型</th>
+              <th>来源</th>
+              <th>脚本</th>
+              <th class="col-ok">成功</th>
+              <th class="num">大小</th>
+            </tr>
+          </thead>
+          <tbody id="records-body"></tbody>
+        </table>
+        <div class="empty" id="records-empty" hidden>没有符合条件的记录</div>
+      </div>
+      <div class="pager">
+        <span id="records-total" class="muted"></span>
+        <span class="spacer"></span>
+        <label class="inline-field">每页
+          <select id="page-size">
+            <option value="50">50</option>
+            <option value="100">100</option>
+            <option value="200">200</option>
+          </select>
+        </label>
+        <button type="button" class="btn small" id="page-prev">上一页</button>
+        <span id="page-info" class="muted"></span>
+        <button type="button" class="btn small" id="page-next">下一页</button>
+      </div>
+    </section>
+
+    <!-- 人员与 Key -->
+    <section id="tab-persons" class="tab" hidden>
+      <div class="section-head">
+        <div>
+          <h2>人员与 Key</h2>
+          <p class="muted">每台电脑一个 Key，在那台电脑的扩展弹窗「设置 → 数据上报」里填中心地址和 API Key（存在桥接的 ~/.page-recorder/report.json）。那台电脑上所有浏览器、指纹浏览器环境的数据都算这个人的。</p>
+        </div>
+        <form id="person-form" class="inline-form">
+          <input name="name" maxlength="64" placeholder="人员姓名" required>
+          <button class="btn primary" type="submit">新建人员</button>
+        </form>
+      </div>
+      <div id="persons-list" class="persons"></div>
+    </section>
+
+    <!-- 统计 -->
+    <section id="tab-stats" class="tab" hidden>
+      <div class="cards" id="stats-cards"></div>
+      <div class="panel">
+        <div class="panel-head"><h3>最近 30 天每天的记录数</h3><span class="muted small">按记录产生的时间</span></div>
+        <div class="chart" id="stats-daily"></div>
+      </div>
+      <div class="panel-row">
+        <div class="panel"><div class="panel-head"><h3>按人员</h3></div><div id="stats-person"></div></div>
+        <div class="panel"><div class="panel-head"><h3>按平台</h3></div><div id="stats-platform"></div></div>
+        <div class="panel"><div class="panel-head"><h3>按店铺</h3></div><div id="stats-store"></div></div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section id="tab-settings" class="tab" hidden>
+      <div class="panel">
+        <div class="panel-head"><h3>保留期</h3><span class="muted small">超过天数的记录每小时清理一次（按中心收到的时间算）；0 = 不删</span></div>
+        <form id="retention-form" class="retention">
+          <label class="field"><span>运行结果（run）</span><span class="with-unit"><input type="number" name="run" min="0" max="36500" step="1" required><em>天</em></span></label>
+          <label class="field"><span>录制包（script）</span><span class="with-unit"><input type="number" name="script" min="0" max="36500" step="1" required><em>天</em></span></label>
+          <label class="field"><span>请求记录（requests）</span><span class="with-unit"><input type="number" name="requests" min="0" max="36500" step="1" required><em>天</em></span></label>
+          <div class="filter-actions"><button class="btn primary" type="submit">保存保留期</button></div>
+        </form>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3>平台规则</h3>
+          <span class="muted small">网址的主机名等于某个 host、或以「.host」结尾，就算这个平台。各台桥接连上中心后用这份。</span>
+        </div>
+        <textarea id="platforms-text" class="code-input" spellcheck="false" rows="18"></textarea>
+        <p class="form-error" id="platforms-error" role="alert"></p>
+        <div class="filter-actions">
+          <button class="btn primary" type="button" id="platforms-save">保存平台规则</button>
+          <button class="btn" type="button" id="platforms-format">整理格式</button>
+          <button class="btn" type="button" id="platforms-default">填入默认规则</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 记录详情 -->
+<div id="drawer" class="drawer" hidden>
+  <div class="drawer-backdrop" data-close></div>
+  <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <header class="drawer-head">
+      <h2 id="drawer-title">记录详情</h2>
+      <button class="btn ghost small" type="button" data-close>关闭</button>
+    </header>
+    <div class="drawer-body">
+      <dl class="meta" id="drawer-meta"></dl>
+      <div class="json-head">
+        <h3>完整 JSON</h3>
+        <span class="spacer"></span>
+        <button class="btn small" type="button" id="drawer-copy">复制</button>
+        <button class="btn small" type="button" id="drawer-download">下载</button>
+      </div>
+      <p class="hint" id="drawer-cut" hidden></p>
+      <pre class="json" id="drawer-json"></pre>
+    </div>
+  </aside>
+</div>
+
+<!-- 新 Key -->
+<div id="modal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title"></h2>
+    <p class="warn">Key 全文只显示这一次，关掉就看不到了。请现在复制，填到这个人那台电脑的扩展弹窗「设置 → 数据上报 → API Key」里。</p>
+    <code class="key-box" id="modal-key"></code>
+    <div class="filter-actions">
+      <button class="btn primary" type="button" id="modal-copy">复制 Key</button>
+      <button class="btn" type="button" id="modal-close">我已保存，关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

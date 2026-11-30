@@ -5,6 +5,7 @@ node_modules/
 *.tgz
 .env
 .env.*
+!server/.env.example
 .claude/
 .idea/
 .vscode/
