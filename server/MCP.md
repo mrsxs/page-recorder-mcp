@@ -15,6 +15,8 @@ Key 的权限在后台「人员与 Key」里发 Key 时选（「发 Key」=普�
 
 ## 接入
 
+一步步的接入（含扩展里怎么填、WorkBuddy 配置文件在哪）见 [SETUP.md](SETUP.md)。
+
 **Claude Code**：
 
 ```bash
