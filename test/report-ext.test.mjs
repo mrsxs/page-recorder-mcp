@@ -308,6 +308,11 @@ test('经中心同步（扩展）：收下一条就记下是哪个中心上谁�
   assert.equal(r.ok, true);
   assert.deepEqual(store.get('centerRecv').t, { center: 'http://c', personId: 2, version: 'v2', savedAt: 5, localSavedAt: r.savedAt });
   assert.deepEqual(Object.keys(store.get('rqScriptDue')), ['other'], '这条之前排着的上报撤掉，别的不动');
+  // 排着的上报读到的刚好是收来、没改过的内容：不报（不把收来的当成自己的新版）
+  store.set('rqScriptDue', { t: Date.now() - 1 });
+  await bg.reportScriptNow('t');
+  assert.equal(queued(store).length, 0);
+  assert.deepEqual(store.get('rqScriptDue'), {});
   // 脚本 id 叫 __proto__ 也按普通的一条记
   const p = await bg.applySharedItem(c, { ...raw, id: '__proto__', state: { id: '__proto__', startUrl: 'https://sellerhub.shein.com/' } }, { fromLan: true, expectAt: 0, center: { url: 'http://c', personId: 2, version: 'v9', savedAt: 5 } });
   assert.equal(p.ok, true);

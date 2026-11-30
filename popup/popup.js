@@ -768,6 +768,7 @@ $('#reportSave').onclick = async () => {
   // 换了中心地址、Key：「中心」区块里的列表是旧的，作废，下次打开重新读
   centerData = null;
   centerError = '';
+  centerGen++;
   const t = r.status.test;
   toast(!t ? '已保存（还没填 API Key）' : t.ok ? `已保存，连上中心了：${t.person || '已认出这个 Key'}` : `已保存，但连不上中心：${t.error}`);
 };
@@ -1078,6 +1079,7 @@ const sharedOf = (id) => ((data.sharedInfo || {}).shared || []).find((x) => x.id
 let centerData = null; // { list: { center, person, personId, mine, team }, instanceId, recv }
 let centerBusy = false;
 let centerError = ''; // 打开区块时自动读取失败的原因：显示在区块里（不弹提示）
+let centerGen = 0; // 改一次中心地址、Key 加一：改之前发出去、之后才回来的列表不要
 // 收过的记录要是这个中心的才算（换过中心，旧中心的版本号对不上这里的）
 const centerRecvOf = (id) => (centerData && Object.hasOwn(centerData.recv, id) && centerData.recv[id].center === centerData.list.center ? centerData.recv[id] : null);
 // 一条中心脚本在这个浏览器里的情况：tag 显示的标签，btn 按钮（没有就不显示），ask 覆盖前要问（这里改过、或者不是从中心收的）
@@ -1172,8 +1174,10 @@ async function loadCenter(quiet) {
   if (centerBusy) return; // 正在接收、正在读：不叠着来
   centerBusy = true;
   renderCenter();
+  const gen = centerGen;
   const r = await send({ type: 'centerList' });
   centerBusy = false;
+  if (gen !== centerGen) return renderCenter(); // 读的时候改了中心地址、Key：这份是旧的
   if (!r || r.error) {
     centerError = (r && r.error) || '后台没有响应';
     if (!quiet) toast('读取失败：' + centerError);
@@ -1182,12 +1186,14 @@ async function loadCenter(quiet) {
   }
   centerError = '';
   centerData = { list: r.list, instanceId: r.instanceId, recv: r.recv || {} };
-  data.centerShared = Object.fromEntries(r.list.mine.filter((x) => x.shared).map((x) => [x.id, true]));
+  // 和后台记的一样：中心给了 sharedIds（含还没传上去就先共享的）按它，没给按 mine 里的 shared
+  data.centerShared = Object.fromEntries((Array.isArray(r.list.sharedIds) ? r.list.sharedIds : r.list.mine.filter((x) => x.shared).map((x) => x.id)).map((id) => [id, true]));
   renderCenter();
 }
 $('#centerBox').addEventListener('toggle', () => { if ($('#centerBox').open && !centerData && !centerBusy && !$('#centerFetch').disabled) loadCenter(true); });
 $('#centerFetch').onclick = () => loadCenter(false);
 $('#centerUpload').onclick = async () => {
+  if (centerBusy) return toast('正在接收或读取，等它完了再传');
   const ids = centerPending().map((x) => x.id);
   if (!ids.length) return;
   const r = await send({ type: 'centerUpload', ids });
@@ -1213,7 +1219,8 @@ $('#centerList').addEventListener('click', async (e) => {
   }
   // 同一条脚本 id 只收一份（「我的」和「团队」里都有同 id 的，按点的那一条）
   const seen = new Set();
-  const items = pick.map(([x]) => x).filter((x) => !seen.has(x.id) && seen.add(x.id)).map((x) => ({ personId: x.personId, id: x.id }));
+  // version：看到的是中心上哪一版，中心现在给的不是这一版就不收（刚更新、回退了），刷新了再看
+  const items = pick.map(([x]) => x).filter((x) => !seen.has(x.id) && seen.add(x.id)).map((x) => ({ personId: x.personId, id: x.id, version: x.version }));
   if (!items.length) return;
   // 这台电脑上和别的环境共享着的：覆盖后那些环境也跟着变成这一版（和局域网接收一样先说）
   const sharedHere = items.filter((x) => lib.has(x.id) && sharedOf(x.id));
@@ -1222,11 +1229,12 @@ $('#centerList').addEventListener('click', async (e) => {
   b.disabled = true;
   renderCenter();
   const r = await send({ type: 'centerReceive', items, center: centerData.list.center, expect: Object.fromEntries(items.map((x) => [x.id, lib.has(x.id) ? lib.get(x.id).savedAt : 0])) });
-  centerBusy = false;
   b.disabled = false;
+  // 先把脚本库刷新完再放开（不然刚收进来的、还没拿到来源记录的会被算进「传上去」）
   await refresh(true);
+  centerBusy = false;
   renderLibrary();
-  // 收下的是中心上现在的版本（可能比列表里显示的新）：重新读一遍列表，标签按收下的版本算
+  // 重新读一遍列表和收过的版本，标签按收下的版本算
   await loadCenter(true);
   if (!r || r.error) return toast('接收失败：' + ((r && r.error) || '后台没有响应'));
   const failed = r.failed || [];

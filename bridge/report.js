@@ -79,10 +79,14 @@ function postJson(base, p, text, timeoutMs, maxResponse = MAX_RESPONSE, signal) 
       res.on('error', reject);
     });
     req.on('timeout', () => req.destroy(new Error('连中心超时')));
-    // 不等了（弹窗取消、整批到时限）：正在下载的这一条也断掉
+    // 不等了（弹窗取消、整批到时限、浏览器断开）：正在下载的这一条也断掉。这一条完了就摘掉监听（一批要发很多条）
     if (signal) {
-      if (signal.aborted) req.destroy(new Error(String(signal.reason || '已取消')));
-      else signal.addEventListener('abort', () => req.destroy(new Error(String(signal.reason || '已取消'))), { once: true });
+      const onAbort = () => req.destroy(new Error(String(signal.reason || '已取消')));
+      if (signal.aborted) onAbort();
+      else {
+        signal.addEventListener('abort', onAbort, { once: true });
+        req.on('close', () => signal.removeEventListener('abort', onAbort));
+      }
     }
     req.on('error', (e) => reject(e.code === 'ECONNREFUSED' ? new Error('中心拒绝连接（地址、端口不对，或者中心没启动）')
       : e.code === 'EHOSTUNREACH' || e.code === 'ENETUNREACH' ? new Error('连不上中心（不在同一个网络？）') : e));
@@ -267,7 +271,7 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
     if (!msg || msg.ok !== true) throw new Error('中心的回应解不开（地址填的可能不是中心）');
     return msg;
   }
-  const snapshot = () => { const c = loadConfig(); return { url: c.url, key: c.key }; };
+  const snapshot = () => { const c = loadConfig(); return { url: c.url, key: c.key, gen: cfgGen }; };
 
   async function flush() {
     if (flushing) { again = true; return flushing; }
@@ -444,7 +448,7 @@ function createReporter({ dir, version = '', log = () => {}, machine = os.hostna
   // Key 被停用时顺带让发件箱也停发（和上报遇到时一样）
   // c：配置快照，一批请求用同一份（中途改了中心地址、Key 也不会混着发）
   async function request(p, body, { timeoutMs = 60000, maxResponse, maxOut, signal, c = snapshot() } = {}) {
-    const gen = cfgGen;
+    const gen = c.gen; // 这份配置是哪一代的：拿旧 Key 发的被停用了，不拿它去停现在的发件箱
     try {
       return await call(p, body, timeoutMs, c, { maxResponse, maxOut, signal });
     } catch (e) {

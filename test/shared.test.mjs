@@ -1108,7 +1108,7 @@ test('经中心同步：列出自己各台电脑传的和团队共享的脚本�
     const list = await w.request('centerScripts', {});
     assert.equal(list.person, '张三');
     assert.equal(list.personId, zhang.id);
-    assert.equal(list.center, c.base, '列表带上是哪个中心的');
+    assert.equal(list.center, `${c.base}#${zhang.kid}`, '列表带上是哪个中心（地址 + Key）的');
     assert.deepEqual(list.mine.map((x) => [x.id, x.browser.instanceId, x.shared]), [['a', 'other', false]]);
     assert.deepEqual(list.team.map((x) => [x.person, x.personId, x.id, x.name]), [['李四', li.id, 't', '李四的 t']]);
     assert.equal(list.team[0].browser, undefined);
@@ -1117,7 +1117,7 @@ test('经中心同步：列出自己各台电脑传的和团队共享的脚本�
     const r = await w.request('centerReceive', { items: [{ personId: zhang.id, id: 'a' }, { personId: li.id, id: 't' }, { personId: li.id, id: 'p' }, { personId: li.id, id: 't' }] });
     assert.deepEqual(r.received.map((x) => [x.id, x.personId]), [['a', zhang.id], ['t', li.id]], '重复的只收一次');
     assert.equal(r.received[1].version, list.team[0].version, '回报收的是中心的哪一版');
-    assert.equal(r.received[1].center, c.base);
+    assert.equal(r.received[1].center, list.center);
     assert.equal(r.received[1].localSavedAt, w.lib.get('t').savedAt);
     assert.deepEqual(r.failed.map((x) => x.id), ['p']);
     assert.match(r.failed[0].error, /没有这条脚本|取消共享/);
@@ -1134,7 +1134,11 @@ test('经中心同步：列出自己各台电脑传的和团队共享的脚本�
 
     // 弹窗的列表是别的中心的（中途换了地址）：不收
     await assert.rejects(w.request('centerReceive', { items: [{ personId: li.id, id: 't' }], center: 'http://10.9.9.9:17330' }), /刷新/);
-    assert.deepEqual(await w.request('centerShare', { id: 'a', on: true }), { shared: true, exists: true, savedAt: t0 });
+    await assert.rejects(w.request('centerReceive', { items: [{ personId: li.id, id: 't' }], center: c.base }), /刷新/, '同一个地址换了 Key 也算换了中心');
+    // 用户看到的版本和中心现在给的不一样（刚更新过）：不收
+    const moved = await w.request('centerReceive', { items: [{ personId: li.id, id: 't', version: 'old-version' }], center: list.center, expect: { t: w.lib.get('t').savedAt } });
+    assert.match(moved.failed[0].error, /刚变过/);
+    assert.deepEqual(await w.request('centerShare', { id: 'a', on: true }), { center: list.center, shared: true, exists: true, savedAt: t0 });
     assert.deepEqual((await w.request('centerScripts', {})).sharedIds, ['a']);
     assert.deepEqual((await H.send(c, '/api/v1/scripts', li.key)).msg.team.map((x) => x.id), ['a']);
     await assert.rejects(w.request('centerShare', { id: '../x', on: true }), /参数不对/);
