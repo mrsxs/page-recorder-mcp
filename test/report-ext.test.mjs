@@ -247,6 +247,23 @@ test('上报（扩展）：脚本存进脚本库后要报的先记下来，后�
   await assert.rejects(bg.handle({ type: 'reportBridge', op: 'config', key: 'prk_x' }, {}), /不是本机/);
 });
 
+test('上报（扩展）：AI 改脚本库里的说明（save_api_docs）、合并出新脚本，都排进上报；上报关着不排', async () => {
+  const nav = { kind: 'step', id: 's1', ts: 1, type: 'navigate', url: 'https://sellerhub.shein.com/#/goods/list' };
+  const lib = { ...item('d1'), events: [nav], savedAt: 1 };
+  const { bg, store } = loadBackground({ reportCfg: { enabled: true, stores: {} }, 'lib:d1': lib, libIndex: [{ id: 'd1', name: '脚本 d1', savedAt: 1 }] });
+  const c = await bg.load();
+  assert.equal((await bg.saveDocsTo(c, 'd1', { description: '新说明' })).ok, true);
+  assert.equal(store.get('lib:d1').aiDocs.description, '新说明');
+  assert.ok(Object.hasOwn(store.get('rqScriptDue') || {}, 'd1'), '改了说明是新的一版，排进上报');
+  const m = await bg.mergeRecordings(c, { parts: [{ recording: 'd1' }], name: '合并的' });
+  assert.ok(Object.hasOwn(store.get('rqScriptDue'), m.id), '合并出来的新脚本也报');
+
+  assert.equal((await bg.handle({ type: 'reportSet', enabled: false }, {})).ok, true);
+  store.set('rqScriptDue', {});
+  await bg.saveDocsTo(c, 'd1', { description: '再改' });
+  assert.deepEqual(store.get('rqScriptDue'), {}, '上报关着不排');
+});
+
 test('上报（扩展）：脚本 id 叫 constructor 这类名字也照常上报；还没连过桥接也有 instanceId', async () => {
   const { bg, store } = loadBackground({ reportCfg: { enabled: true, stores: {} } });
   await bg.load();

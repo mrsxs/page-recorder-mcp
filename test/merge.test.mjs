@@ -222,3 +222,50 @@ test('接口说明里前一段是空的、参数说明只写了一部分：后�
   const m = PR_EXPORTER.mergeRecordings([{ item: a }, { item: b }], { id: 'D' });
   assert.deepEqual(m.aiDocs.apis['GET /api/search'], { description: '搜商品', params: { 'query.q': '关键词', 'query.page': '页码' } });
 });
+
+// 拼多多「对账中心」这类：点了新开一个标签页，账单在新标签页里查（录制时新标签页里的步骤、请求标着 tab: k）
+function recKid(id, ts0) {
+  const home = 'https://mms.pdd.test/home/';
+  const bills = 'https://cashier.pdd.test/main/bills?tab=4001';
+  return {
+    name: '交易收入' + id,
+    state: { id, startUrl: home, title: '首页' },
+    events: [
+      step(id + '0', ts0, { type: 'navigate', url: home }),
+      step(id + '1', ts0 + 100, { type: 'click', url: home, target: tgt('#bill', '对账中心', 'button') }),
+      Object.assign(req(id + 'r0', ts0 + 150, 'POST', 'https://cashier.pdd.test/api/bill/list', { page: 1 }), { otherTab: true, tab: 1, pageUrl: bills }),
+      step(id + '2', ts0 + 200, { type: 'navigate', url: bills, tab: 1 }),
+      step(id + '3', ts0 + 300, { type: 'click', url: bills, target: tgt('#query', '查询', 'button'), tab: 1 }),
+      Object.assign(req(id + 'r1', ts0 + 350, 'POST', 'https://cashier.pdd.test/api/bill/stat', { begin: 1 }), { otherTab: true, tab: 1, pageUrl: bills }),
+    ],
+    apiOverrides: {},
+    aiDocs: {},
+  };
+}
+
+test('新开标签页里的步骤带着是第几个新标签页；只在新标签页里发过的接口标出来；在同一标签页里发的接口照样等', () => {
+  const r = recKid('K', 1000);
+  const out = PR_EXPORTER.build(r.events, {}, r.state, {}, {});
+  const steps = out.bundle.recording.steps;
+  assert.deepEqual(steps.map((s) => s.tab || 0), [0, 0, 1, 1]);
+  const stat = out.bundle.recording.apis.find((a) => a.name.includes('/api/bill/stat'));
+  assert.equal(stat.newTab, true);
+  const A = analyzeOf(r);
+  assert.deepEqual(A.steps[3].waitFor.map((i) => A.apis[i].name), [stat.name], '新标签页里点查询，等的是新标签页里发的接口');
+  assert.deepEqual(A.steps[1].waitFor, [], '主标签页里点「对账中心」不等新标签页里的请求');
+});
+
+test('合并：每段的新标签页编号接着往后排；某段从新标签页里的步骤开始，那段就在主标签页里接着做', () => {
+  const m = PR_EXPORTER.mergeRecordings([{ item: recKid('P', 1000) }, { item: recKid('Q', 5000) }], { id: 'MK' });
+  const tabs = m.events.filter((e) => e.kind === 'step').map((e) => e.tab || 0);
+  assert.deepEqual(tabs.slice(-4), [0, 0, 2, 2], '第二段的第 1 个新标签页成了第 2 个');
+  const part = PR_EXPORTER.mergeRecordings([{ item: recKid('P', 1000) }, { item: recKid('Q', 5000), from: 4 }], { id: 'MK2' });
+  const last = part.events.filter((e) => e.kind === 'step').slice(-2);
+  assert.deepEqual(last.map((e) => [e.type, e.tab || 0]), [['navigate', 0], ['click', 0]], '从新标签页里的「查询」开始：先在主标签页打开那一页再点');
+  assert.equal(last[0].url, 'https://cashier.pdd.test/main/bills?tab=4001', '打开的是那个新标签页里的页面，不是主标签页之前的页面');
+  const moved = part.events.filter((e) => e.kind === 'request' && e.id.includes('Qr1'));
+  assert.ok(moved.every((e) => !e.tab && !e.otherTab), '挪到主标签页的请求也不再算新标签页的');
+  const A = PR_EXPORTER.analyze(part.events, {}, part.state, part.apiOverrides, part.aiDocs);
+  const q = A.steps[A.steps.length - 1];
+  assert.ok(q.waitFor.length, '主标签页里点查询，等它发的接口');
+});

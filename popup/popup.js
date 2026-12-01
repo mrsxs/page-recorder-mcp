@@ -351,6 +351,7 @@ function renderTimeline() {
       try { fh = new URL(e.frame.url).host; } catch (x) { /* ignore */ }
       frameTag = `<span class="frametag" title="${esc(e.frame.url)}">iframe · ${esc(fh)}</span>`;
     }
+    if (e.tab) frameTag += `<span class="frametag" title="录制时前面的操作新开的第 ${e.tab} 个标签页，回放时到新开的那个标签页里做">新标签页 ${e.tab}</span>`;
     // 原始操作由语义步骤负责回放，不单独设可选
     const opt = tlEditing || sub ? '' : `<button class="opt${e.optional ? ' on' : ''}" data-id="${esc(e.id)}" title="可选步骤：回放时页面上有这个元素就执行，没有就跳过（比如只在未登录时出现的登录）">可选</button>`;
     const grp = kids ? `<button class="grp${tlOpen.has(e.id) ? ' on' : ''}" data-grp="${esc(e.id)}" title="这一步是由几个原始操作合成的，回放时按这一步执行">${tlOpen.has(e.id) ? '收起原始操作' : `展开 ${kids.length} 个原始操作`}</button>` : '';
