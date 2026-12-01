@@ -207,6 +207,37 @@ test('runtime: 回放打开页面时不比会过期的参数，要跳转时去�
   assert.equal(other.win.location.href, 'https://app.test/page?id=2', '旧令牌去掉再打开，让站点重新发');
 });
 
+test('runtime: 直接请求按返回头的 charset 解（GBK 接口不乱码）；头里写 ISO-8859-1 的、写 GBK 但内容是 UTF-8 中文或带 BOM 的、没写或不认识的照 UTF-8；短 GBK 恰好是合法 UTF-8 的不误判', async () => {
+  const { win } = runtimeEnv('https://trade.test/page');
+  win.TextDecoder = TextDecoder;
+  const wrap = (bytes) => Buffer.concat([Buffer.from('{"title":"'), Buffer.from(bytes), Buffer.from('"}')]);
+  const bodies = {
+    gbk: [wrap([0xb6, 0xa9, 0xb5, 0xa5]), 'text/html;charset=GBK'],
+    // 「女」的 GBK (c5 ae) 恰好是合法 UTF-8（Ů），解不出三字节的字，照头里的 GBK
+    short: [wrap([0xc5, 0xae]), 'text/html;charset=GBK', '女'],
+    utf8: [wrap(Buffer.from('订单')), 'application/json'],
+    unknown: [wrap(Buffer.from('订单')), 'application/json; charset=x-nope'],
+    latin1: [wrap(Buffer.from('订单')), 'application/json; charset=ISO-8859-1'],
+    latin1Accent: [wrap(Buffer.from('Café')), 'application/json; charset=ISO-8859-1', 'Café'],
+    gbkButUtf8: [wrap(Buffer.from('订单')), 'application/json; charset=GBK'],
+    bom: [Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), wrap(Buffer.from('é'))]), 'text/plain; charset=GBK', 'é'],
+    // 不是 charset 参数、不是完整编码名的不算，照 UTF-8：「女」的 GBK (c5 ae) 解成 Ů
+    otherParam: [wrap([0xc5, 0xae]), 'application/json; x-charset=GBK', 'Ů'],
+    partialName: [wrap([0xc5, 0xae]), 'application/json; charset=gbk+custom', 'Ů'],
+  };
+  win.fetch = async (url) => {
+    const [body, ct] = bodies[new URL(String(url)).searchParams.get('k')];
+    return new Response(body, { headers: { 'content-type': ct } });
+  };
+  const api = { name: 'GET /detail', fn: 'detail', method: 'GET', url: 'https://trade.test/detail?k=gbk', pathTemplate: '/detail', params: { query: { k: 'gbk' } } };
+  const rt = await win.__pageRecorderRuntime({ steps: [], apis: [api] }, {}, {}, cfg, { live: { headers: {}, fields: {} } });
+  for (const [k, [, , want = '订单']] of Object.entries(bodies)) {
+    const r = await rt.api.call('detail', { k });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.data.title, want, k);
+  }
+});
+
 // ======================= background.js =======================
 
 function loadBackground(tabs) {
