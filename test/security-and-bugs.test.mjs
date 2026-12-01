@@ -660,6 +660,103 @@ test('录制通道：两种注入顺序下都保留首个请求，直到后台�
   }
 });
 
+test('录制通道：fetch / XHR 的返回按 charset 解，GBK 接口不乱码；头里写错 charset 的照 UTF-8，短 GBK 恰好是合法 UTF-8 的不误判，请求体照 UTF-8', async () => {
+  const scripts = ['inject/hook.js', 'content/recorder.js'].map((p) => readFileSync(join(root, p), 'utf8'));
+  const messages = [];
+  const listeners = new Set();
+  const work = [];
+  class Channel {
+    constructor() {
+      this.port1 = { postMessage: (data) => work.push(() => this.port2.onmessage?.({ data })) };
+      this.port2 = { postMessage: (data) => work.push(() => this.port1.onmessage?.({ data })) };
+    }
+  }
+  // 分几块到：GBK 的前一块是合法的 ASCII，到第二块才解不开，「订」(b6 a9)、「单」(b5 a5) 各拆在两块里；
+  // 「中」(d6 d0) 的 d6 恰好是合法的 UTF-8 首字节，要到下一块才解不开；ISO-8859-1 的 é (e9) 在结尾，读完 flush 时才解不开；
+  // UTF-8 的「订」(e8 ae a2) 拆在两块中间；「女」的 GBK (c5 ae) 恰好是合法 UTF-8（Ů），解不出三字节的字，读完照头里的 GBK
+  const chunked = (parts) => new ReadableStream({ start(c) { for (const p of parts) c.enqueue(new Uint8Array(Buffer.from(p))); c.close(); } });
+  const replies = {
+    '/gbk': () => new Response(chunked(['{"title":"', [0xb6], [0xa9, 0xb5], [0xa5], '"}']), { headers: { 'content-type': 'text/html;charset=GBK' } }),
+    '/gbk-lead': () => new Response(chunked(['{"title":"', [0xd6], [0xd0, 0xce, 0xc4], '"}']), { headers: { 'content-type': 'text/html; charset="gbk"' } }),
+    '/latin1-eof': () => new Response(chunked(['caf', [0xe9]]), { headers: { 'content-type': 'text/plain;charset=ISO-8859-1' } }),
+    '/latin1': () => new Response(chunked(['{"title":"', [0xe8], [0xae, 0xa2, ...Buffer.from('单"}')]]), { headers: { 'content-type': 'application/json;charset=ISO-8859-1' } }),
+    '/gbk-short': () => new Response(chunked(['{"title":"', [0xc5], [0xae], '"}']), { headers: { 'content-type': 'text/html;charset=GBK' } }),
+    '/gbk-utf8': () => new Response(chunked(['{"title":"', [0xe8, 0xae], [0xa2, ...Buffer.from('单"}')]]), { headers: { 'content-type': 'application/json;charset=GBK' } }),
+    '/post': () => new Response('{}', { headers: { 'content-type': 'application/json' } }),
+  };
+  const gbkJson = Buffer.concat([Buffer.from('{"title":"'), Buffer.from([0xb6, 0xa9, 0xb5, 0xa5]), Buffer.from('"}')]);
+  class FakeXHR {
+    open(method, url) { this.url = url; }
+    setRequestHeader() {}
+    addEventListener(type, fn) { if (type === 'loadend') this.onloadend = fn; }
+    getAllResponseHeaders() { return 'content-type: text/html;charset=GBK\r\n'; }
+    getResponseHeader() { return 'text/html;charset=GBK'; }
+    send() {
+      this.status = 200;
+      this.response = this.responseType === 'blob' ? new Blob([gbkJson]) : new Uint8Array(gbkJson).buffer;
+      work.push(() => this.onloadend());
+    }
+  }
+  const env = {
+    location: { href: 'https://trade.test/' },
+    document: { addEventListener() {}, title: '' },
+    chrome: { runtime: { id: 'test', onMessage: { addListener() {} }, sendMessage(msg) {
+      if (msg.type === 'hello') return Promise.resolve({ capture: true, settings: {} });
+      messages.push(msg);
+      return Promise.resolve({});
+    } } },
+    URL, URLSearchParams, Headers, TextDecoder, MessageChannel: Channel,
+    XMLHttpRequest: FakeXHR, setTimeout, clearTimeout, setInterval() {},
+    Request, Response, Blob,
+    fetch: async (input) => replies[new URL(input.url || input).pathname](),
+    addEventListener(type, fn) { if (type === 'message') listeners.add(fn); },
+    removeEventListener(type, fn) { if (type === 'message') listeners.delete(fn); },
+    postMessage(data, origin, ports = []) {
+      work.push(() => {
+        let stopped = false;
+        for (const fn of [...listeners]) {
+          fn({ source: window, data, ports, isTrusted: true, stopImmediatePropagation() { stopped = true; } });
+          if (stopped) break;
+        }
+      });
+    },
+  };
+  const ctx = vm.createContext(env);
+  const window = vm.runInContext('globalThis', ctx);
+  window.window = window.top = window.parent = window;
+  for (const s of scripts) vm.runInContext(s, ctx);
+  await vm.runInContext(`Promise.all([
+    fetch('https://trade.test/gbk'),
+    fetch('https://trade.test/latin1'),
+    fetch('https://trade.test/gbk-lead'),
+    fetch('https://trade.test/latin1-eof'),
+    fetch('https://trade.test/gbk-short'),
+    fetch('https://trade.test/gbk-utf8'),
+    fetch(new Request('https://trade.test/post', { method: 'POST', body: '{"q":"Café"}', headers: { 'content-type': 'application/json;charset=GBK' } })),
+  ])`, ctx);
+  vm.runInContext(`for (const rt of ['arraybuffer', 'blob']) {
+    const x = new XMLHttpRequest();
+    x.open('GET', 'https://trade.test/xhr-' + rt);
+    x.responseType = rt;
+    x.send();
+  }`, ctx);
+  for (let i = 0; i < 40 && messages.length < 9; i++) {
+    await new Promise(setImmediate);
+    while (work.length) work.shift()();
+  }
+  const byPath = Object.fromEntries(messages.map((m) => [new URL(m.event.url).pathname, m.event]));
+  assert.deepEqual(Object.keys(byPath).sort(), ['/gbk', '/gbk-lead', '/gbk-short', '/gbk-utf8', '/latin1', '/latin1-eof', '/post', '/xhr-arraybuffer', '/xhr-blob']);
+  assert.equal(byPath['/gbk'].responseBody.value.title, '订单');
+  assert.equal(byPath['/gbk-short'].responseBody.value.title, '女');
+  assert.equal(byPath['/gbk-utf8'].responseBody.value.title, '订单', '头里写 GBK、内容是 UTF-8 中文的照 UTF-8');
+  assert.equal(byPath['/xhr-arraybuffer'].responseBody.value.title, '订单');
+  assert.equal(byPath['/xhr-blob'].responseBody.value.title, '订单');
+  assert.equal(byPath['/gbk-lead'].responseBody.value.title, '中文');
+  assert.equal(byPath['/latin1-eof'].responseBody.value, 'café');
+  assert.equal(byPath['/latin1'].responseBody.value.title, '订单', '头里写 ISO-8859-1、内容是 UTF-8 的照 UTF-8');
+  assert.equal(byPath['/post'].requestBody.value.q, 'Café', '请求体是浏览器按 UTF-8 编的，不按头里的 GBK 解');
+});
+
 test('runtime: 显式传入的数组替换录制数组，调用参数中的模板文本按字面发送', async () => {
   const { win, fetchCalls } = createRuntimeEnv();
   const api = { name: 'batch', url: 'https://app.test/batch', method: 'POST', bodyType: 'json',

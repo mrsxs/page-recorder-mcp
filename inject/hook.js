@@ -136,12 +136,56 @@
     return o;
   }
 
-  // 以流的方式读取响应副本：超过上限或超时(长连接/SSE)就截断，不影响页面自身读取
-  async function readStream(res, ct, maxMs) {
+  // 头里写的 charset 对应的解码器；没写、写的是 UTF-8、浏览器不认识的编码名都是 null（照 UTF-8）
+  function charsetDecoder(ct) {
+    const m = /(?:^|;)\s*charset\s*=\s*["']?([\w.:-]+)/i.exec(ct || '');
+    try { const d = m && new TextDecoder(m[1]); return d && d.encoding !== 'utf-8' ? d : null; } catch (e) { return null; }
+  }
+  // 边收字节边解码。头里写了别的 charset 时先当 UTF-8 严格解（留着原始字节），解不开再换头里的编码从头解：
+  // - 写 ISO-8859-1 / windows-1252 的（Tomcat 常这么写错，内容其实是 UTF-8）：严格解得开就是 UTF-8
+  // - 写 GBK、Big5 这些的：还得解出中文这类三字节的字（BOM 也算）才认 UTF-8。只有一两个汉字的 GBK
+  //   常常恰好也是合法 UTF-8（「女」解成「Ů」），但解出来只有两字节的拉丁、希腊字母
+  function bodyDecoder(ct) {
+    const alt = charsetDecoder(ct);
+    let dec = new TextDecoder('utf-8', { fatal: !!alt, ignoreBOM: !!alt });
+    let seen = alt ? [] : null;
+    let sure = !alt || alt.encoding === 'windows-1252'; // 严格解得开就认 UTF-8
+    const swap = () => {
+      dec = alt;
+      out.text = '';
+      for (const b of seen) out.text += dec.decode(b, { stream: true });
+      seen = null;
+    };
+    const add = (t) => {
+      if (!sure && /[\u0800-\uffff]/.test(t)) sure = true;
+      out.text += t;
+    };
+    const out = {
+      text: '',
+      push(bytes) {
+        if (!seen) { out.text += dec.decode(bytes, { stream: true }); return; }
+        seen.push(bytes);
+        try { add(dec.decode(bytes, { stream: true })); } catch (e) { swap(); }
+      },
+      // flush 为 false：截断了，最后半个字不要
+      end(flush = true) {
+        if (seen && flush) { try { add(dec.decode()); } catch (e) { swap(); } }
+        if (seen && !sure) swap();
+        if (seen) { seen = null; out.text = out.text.replace(/^\uFEFF/, ''); } // 认定是 UTF-8，BOM 和 res.text() 一样去掉
+        else if (flush) out.text += dec.decode();
+        return out.text;
+      },
+    };
+    return out;
+  }
+  const decodeBody = (buf, ct) => { const d = bodyDecoder(ct); d.push(buf); return d.end(); };
+
+  // 以流的方式读取响应副本：超过上限或超时(长连接/SSE)就截断，不影响页面自身读取。
+  // charset 是按哪个头解码，请求体传空（浏览器发字符串请求体总是 UTF-8，不管头里写的什么）
+  async function readStream(res, ct, maxMs, charset = ct) {
     if (!res.body) return parseText(await res.text(), ct);
     const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let text = '';
+    const body = bodyDecoder(charset);
     let truncated = false;
     const limitMs = maxMs || (/event-stream/i.test(ct || '') ? 5000 : 30000);
     const deadline = Date.now() + limitMs;
@@ -157,15 +201,15 @@
         if (tid !== null) clearTimeout(tid);
         if (r.timeout) { truncated = true; break; }
         if (r.done) break;
-        text += decoder.decode(r.value, { stream: true });
-        if (text.length > maxBody) { truncated = true; break; }
+        body.push(r.value);
+        if (body.text.length > maxBody) { truncated = true; break; }
       }
     } finally {
       if (truncated) reader.cancel().catch(() => {});
     }
-    if (!truncated) text += decoder.decode();
+    const text = body.end(!truncated);
     const out = parseText(text, ct);
-    if (truncated && out) { out.truncated = true; if (out.type === 'json') out.type = 'text'; }
+    if (truncated && out) { out.truncated = true; if (out.type === 'json') { out.type = 'text'; out.value = text; } }
     return out;
   }
 
@@ -349,7 +393,7 @@
             } else {
               try {
                 const reqClone = req.clone();
-                reqBodyP = readStream(reqClone, ct, 5000).catch(() => null);
+                reqBodyP = readStream(reqClone, ct, 5000, '').catch(() => null);
               } catch (e) { reqBodyP = Promise.resolve(null); }
             }
           }
@@ -428,7 +472,9 @@
             } else if (rt === 'document') {
               rec.responseBody = xhr.responseXML ? parseText(new XMLSerializer().serializeToString(xhr.responseXML), ct) : null;
             } else if (rt === 'blob' && TEXT_CT.test(ct) && xhr.response && xhr.response.size <= maxBody) {
-              rec.responseBody = parseText(await xhr.response.text(), ct);
+              rec.responseBody = parseText(decodeBody(await xhr.response.arrayBuffer(), ct), ct);
+            } else if (rt === 'arraybuffer' && TEXT_CT.test(ct) && xhr.response && xhr.response.byteLength <= maxBody) {
+              rec.responseBody = parseText(decodeBody(xhr.response, ct), ct); // 老页面读 GBK 接口常这么写，自己再用 TextDecoder 解
             } else {
               const r = xhr.response;
               rec.responseBody = { type: 'binary', mime: ct, size: (r && (r.size || r.byteLength)) || undefined };
