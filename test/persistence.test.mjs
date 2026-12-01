@@ -347,6 +347,67 @@ test('没登记的扩展目录：从浏览器资料里按扩展 ID 找到，第�
     assert.deepEqual(JSON.parse(readFileSync(join(f.stateDir, 'update.json'), 'utf8')).extensionDirs, [f.ext], '记下来，下次不用再找');
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
+test('pack 打的 zip 解开、按已解压扩展加载的目录（manifest 带 key，ID 按 key 算）：从浏览器资料找到并更新，key 保留、ID 不变', async () => {
+  const f = fixture('9.0.0', join('Desktop', 'page-recorder-1.11.0'));
+  try {
+    const der = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' });
+    const id = extensionIdOfKey(der);
+    writeFileSync(join(f.ext, 'manifest.json'), JSON.stringify({ name: 'Page Recorder', version: '1.0.0', key: der.toString('base64') }));
+    const roots = join(f.base, 'Chrome User Data');
+    mkdirSync(join(roots, 'Default'), { recursive: true });
+    writeFileSync(join(roots, 'Default', 'Secure Preferences'), JSON.stringify({ extensions: { settings: { [id]: { location: 4, path: f.ext } } } }));
+    const updater = createUpdater({ root: f.pkg, version: '9.0.0', stateDir: f.stateDir, home: f.home, log: (x) => f.logs.push(x), browserRoots: [roots] });
+    const c = caller();
+    await updater.updateExtensions([{ instanceId: 'z', version: '1.0.0', extensionId: id, capabilities: ['selfUpdate'] }], c.call);
+    assert.deepEqual(c.calls, ['updatePrepare', 'updateReload'], f.logs.join('\n'));
+    const m = JSON.parse(readFileSync(join(f.ext, 'manifest.json'), 'utf8'));
+    assert.equal(m.version, '9.0.0');
+    assert.equal(m.key, der.toString('base64'), 'key 写回去，扩展 ID 不变、脚本库还在');
+    assert.equal(readFileSync(join(f.ext, 'lib', 'a.js'), 'utf8'), 'new lib');
+    assert.deepEqual(JSON.parse(readFileSync(join(f.stateDir, 'update.json'), 'utf8')).extensionDirs, [f.ext]);
+    assert.equal(await updater.extensionDir(id), f.ext, '更新后照样认得是自己的扩展');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+test('带 key 的目录：同一个包解到几处 ID 都一样，只更新浏览器资料里记着在用的那个；资料里对上几个就不动', async () => {
+  const f = fixture('9.0.0', join('Desktop', 'pr-a'));
+  try {
+    const der = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'der' });
+    const id = extensionIdOfKey(der);
+    const other = join(f.base, 'Downloads', 'pr-b');
+    for (const d of [f.ext, other]) {
+      mkdirSync(join(d, 'lib'), { recursive: true });
+      writeFileSync(join(d, 'lib', 'a.js'), 'old lib');
+      writeFileSync(join(d, 'manifest.json'), JSON.stringify({ name: 'Page Recorder', version: '1.0.0', key: der.toString('base64') }));
+    }
+    const roots = join(f.base, 'Chrome User Data');
+    const prefs = (profile, dir) => {
+      mkdirSync(join(roots, profile), { recursive: true });
+      writeFileSync(join(roots, profile, 'Secure Preferences'), JSON.stringify({ extensions: { settings: { [id]: { location: 4, path: dir } } } }));
+    };
+    prefs('Default', other);
+    const updater = createUpdater({ root: f.pkg, version: '9.0.0', stateDir: f.stateDir, home: f.home, log: (x) => f.logs.push(x), browserRoots: [roots] });
+    updater.rememberExtensionDir(f.ext); // 以前记下过另一份
+    const b = [{ instanceId: 'z', version: '1.0.0', extensionId: id, capabilities: ['selfUpdate'] }];
+    await updater.updateExtensions(b, caller().call);
+    assert.equal(JSON.parse(readFileSync(join(other, 'manifest.json'), 'utf8')).version, '9.0.0', '更新浏览器在用的那份');
+    assert.equal(JSON.parse(readFileSync(join(f.ext, 'manifest.json'), 'utf8')).version, '1.0.0', '记下过、但浏览器没在用的不动');
+
+    writeFileSync(join(other, 'manifest.json'), JSON.stringify({ name: 'Page Recorder', version: '1.0.0', key: der.toString('base64') }));
+    prefs('Profile 1', f.ext); // 两个资料各加载了一份
+    const again = createUpdater({ root: f.pkg, version: '9.0.0', stateDir: join(f.base, 'state2'), home: f.home, log: (x) => f.logs.push(x), browserRoots: [roots] });
+    const c = caller();
+    await again.updateExtensions(b, c.call);
+    assert.deepEqual(c.calls, []);
+    assert.match(f.logs.join('\n'), /对上了 2 个目录/);
+    // 其中一份放在源码仓库里（不能写）：照样算两份，不去写另一份
+    mkdirSync(join(f.base, 'Desktop', '.git'));
+    const third = createUpdater({ root: f.pkg, version: '9.0.0', stateDir: join(f.base, 'state3'), home: f.home, log: (x) => f.logs.push(x), browserRoots: [roots] });
+    const c3 = caller();
+    await third.updateExtensions(b, c3.call);
+    assert.deepEqual(c3.calls, []);
+    assert.equal(JSON.parse(readFileSync(join(other, 'manifest.json'), 'utf8')).version, '1.0.0');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
 test('扩展放在源码仓库的子目录里（.git 在上级目录）：不动', async () => {
   const f = fixture('9.0.0', join('repo', 'extension'));
   try {

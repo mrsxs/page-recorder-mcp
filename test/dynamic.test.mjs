@@ -517,10 +517,262 @@ test('只让页面自己发：打开页面后先照录制把筛选条件填好�
   assert.equal(r.trigger.step, 6);
 });
 
+// 拼多多「对账中心」这类：点了新开一个标签页（cashier…/main/auth?ticket=一次性票据 → 账单页），数据在新标签页里
+const KID_STEPS = [
+  { type: 'navigate', url: 'https://mms.pdd.test/home/', desc: '打开页面' },
+  { type: 'click', desc: '点击 链接 "对账中心"', sends: ['POST mmstk.pdd.test/t.gif #op=click', 'POST apm-a.pdd.test/api/pmm/defined'] },
+  { type: 'navigate', url: 'https://cashier.pdd.test/main/auth?ticket=OLDTICKET123', desc: '打开页面 auth', tab: 1 },
+  { type: 'navigate', url: 'https://cashier.pdd.test/main/bills?tab=4001', desc: '打开页面 账单', tab: 1 },
+  { type: 'click', desc: '点击 查询', tab: 1, waitFor: [0] },
+];
+const BILL = { name: 'POST cashier.pdd.test/templar/api/bill/queryBillStatistics', fn: 'queryBill', title: '账单统计', method: 'POST', host: 'cashier.pdd.test',
+  pathTemplate: '/templar/api/bill/queryBillStatistics', bodyType: 'json', params: { body: { beginTime: 1, endTime: 2 } },
+  toolArgs: [{ arg: 'beginTime', sec: 'body', key: 'beginTime' }], pageGenerated: ['header.anti-content'], okSignals: { success: true } };
+
+test('background: 回放跟着新标签页——录制时的第 k 个新标签页取这次新开的、和那一步同站点的；用过的接着用；等不到返回空', async () => {
+  const bg = loadBackground([]);
+  const tabs = new Map([[10, { id: 10, url: 'about:blank', status: 'complete' }], [11, { id: 11, url: 'https://ads.test/x', status: 'complete' }], [12, { id: 12, url: 'https://cashier.pdd.test/main/bills', status: 'complete' }]]);
+  const orig = bg.chrome;
+  const own = { tabs: { get: async (id) => { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); } } };
+  bg.chrome = new Proxy({}, { get: (t, k) => own[k] || orig[k] });
+  const kids = { root: 1, list: [10, 11, 12], used: new Map() };
+  assert.equal((await bg.kidTab(kids, 1, KID_STEPS[2], Date.now() + 3000)).id, 12, '多弹出的别的站点页面不认，取同站点的');
+  assert.equal((await bg.kidTab(kids, 1, KID_STEPS[3], Date.now() + 3000)).id, 12, '同一个编号接着用这个标签页');
+  assert.equal((await bg.kidTab(kids, 2, { type: 'click' }, Date.now() + 3000)).id, 11, '这一步没地址：按打开顺序取还没用过的（还是空白页的不算）');
+  tabs.delete(12);
+  tabs.set(14, { id: 14, url: 'https://cashier.pdd.test/main/bills', status: 'complete' });
+  kids.list.push(14);
+  assert.equal((await bg.kidTab(kids, 1, KID_STEPS[3], Date.now() + 3000)).id, 14, '之前用的被关掉了：重新找');
+  tabs.set(21, { id: 21, url: 'https://cashier.pdd.test/a', status: 'complete' });
+  tabs.set(22, { id: 22, url: 'https://cashier.pdd.test/b', status: 'complete' });
+  const two = await bg.kidTab({ root: 1, list: [21, 22], used: new Map() }, 1, KID_STEPS[2], Date.now() + 5000);
+  assert.equal(two.ambiguous, 2, '同时有两个同站点的新标签页（用户也点开了一个）：分不清，不往下做');
+  const t0 = Date.now();
+  assert.equal(await bg.kidTab({ root: 1, list: [], used: new Map() }, 1, KID_STEPS[2], Date.now() + 400), null);
+  assert.ok(Date.now() - t0 < 2000);
+});
+
+test('background: 回放跟着新标签页——新标签页里的步骤到这次新开的标签页里做，开头的「打开页面」不再按录制时的地址打开；里面的请求一起抓，跑完关掉', async () => {
+  const bg = loadBackground([]);
+  const tabs = new Map([[1, { id: 1, url: 'https://mms.pdd.test/home/', status: 'complete' }]]);
+  const removed = [];
+  const orig = bg.chrome;
+  const own = { tabs: { get: async (id) => { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); }, remove: async (id) => { removed.push(id); }, sendMessage: async () => ({}), query: async () => [], update: async () => ({}) } };
+  bg.chrome = new Proxy({}, { get: (t, k) => own[k] || orig[k] });
+  bg.pickTab = async () => ({ tabId: 1, created: true });
+  bg.viaSource = async (id, item, b, start) => start;
+  bg.navigateTab = async () => true;
+  bg.attachReal = async () => false;
+  const ran = [];
+  bg.runSegment = async (tabId, key, b, params, apiParams, cfg, seg) => {
+    ran.push([tabId, seg.from, seg.to]);
+    if (tabId === 1 && seg.to === 2) {
+      // 点「对账中心」：站点新开一个标签页（浏览器的 onCreated），里面一打开就发账单接口
+      tabs.set(12, { id: 12, url: 'https://cashier.pdd.test/main/bills?tab=4001', status: 'complete' });
+      bg.adoptReplayKid({ id: 12, openerTabId: 1 });
+      const cap = vm.runInContext('captures', bg).get(12);
+      bg.addCapture(cap, { kind: 'request', id: 'q', ts: Date.now(), method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 200,
+        responseHeaders: { 'content-type': 'application/json' }, responseBody: { type: 'json', value: { success: true, result: { income: 9 } } } }, { tab: { id: 12 }, frameId: 0 });
+    }
+    return { ok: true, completed: seg.to, extracted: {}, responses: [], log: b.recording.steps.slice(seg.from, seg.to).map((s, k) => ({ step: seg.from + k + 1, desc: s.desc, ok: true })) };
+  };
+  const b = { name: '交易收入查询', params: {}, apiParams: {}, config: {}, recording: { startUrl: 'https://mms.pdd.test/home/', steps: KID_STEPS, apis: [{ ...BILL, newTab: true }] } };
+  const r = await bg.runUi({ id: 'r1' }, b, { newTab: true }, null, null);
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(ran, [[1, 0, 2], [12, 4, 5]], '新标签页那段在新开的标签页里做，从「点击 查询」开始');
+  const opened = r.log.filter((l) => l.opened);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened.map((l) => l.step))), [3, 4], '开头两步「打开页面」算新标签页已经打开到了');
+  assert.ok(opened.every((l) => !String(l.opened).includes('OLDTICKET')));
+  const hit = r.network.find((x) => /queryBillStatistics/.test(x.url));
+  assert.equal(hit.tab, 1, '新标签页里发的请求也抓到了，标上是第几个新标签页');
+  assert.deepEqual(JSON.parse(JSON.stringify(removed)), [1, 12], '跑完关掉（newTab 的主标签页和新开的标签页）');
+  assert.equal(vm.runInContext('runningTabs', bg).has(12), false);
+  assert.equal(vm.runInContext('captures', bg).has(12), false);
+  assert.equal(vm.runInContext('replayKids', bg).size, 0);
+
+  // 回放跑在用户指定的标签页里：用户自己在那一页点开的（回放没用到）不关；回放用到的照样关
+  removed.length = 0;
+  ran.length = 0;
+  bg.pickTab = async () => ({ tabId: 1, created: false });
+  const seg0 = bg.runSegment;
+  bg.runSegment = async (tabId, key, b2, params, apiParams, cfg, seg) => {
+    if (tabId === 1 && seg.to === 2) { tabs.set(13, { id: 13, url: 'https://other.test/', status: 'complete' }); bg.adoptReplayKid({ id: 13, openerTabId: 1 }); }
+    return seg0(tabId, key, b2, params, apiParams, cfg, seg);
+  };
+  const r2 = await bg.runUi({ id: 'r1' }, b, { tabId: 1 }, null, null);
+  assert.equal(r2.ok, true, r2.error);
+  assert.ok(removed.includes(12), '回放用到的新标签页关掉');
+  assert.ok(!removed.includes(13), '用户自己点开的不关');
+  assert.ok(!removed.includes(1), '用户指定的标签页不关');
+});
+
+test('background: 页面回放步骤都做完了，可脚本里有说明的查询接口一个都没抓到、也没提取到内容：不算成功', () => {
+  const bg = loadBackground([]);
+  const b = { recording: { apis: [{ ...BILL, newTab: true }, { name: 'POST apm-a.pdd.test/api/pmm/defined', method: 'POST', host: 'apm-a.pdd.test', pathTemplate: '/api/pmm/defined' }, { name: 'POST /x/delete', title: '删除', method: 'POST', host: 'mms.pdd.test', pathTemplate: '/x/delete' }] } };
+  const run = (extra) => Object.assign({ ok: true, completed: 2, total: 2, extracted: {}, responses: [], network: [{ method: 'POST', url: 'https://apm-a.pdd.test/api/pmm/defined', status: 200 }] }, extra);
+  const t = run();
+  bg.checkData(b, t);
+  assert.equal(t.ok, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(t.noData)), ['queryBill'], '只算有说明的查询接口（无关的、写操作的不算）');
+  assert.match(t.error, /账单统计/);
+  assert.match(t.error, /不要因此重做/);
+  for (const ok of [run({ network: [{ method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 200, tab: 1 }] }),
+    run({ responses: [{ api: BILL.name, status: 200 }] }), run({ extracted: { 金额: '9' } }), run({ network: undefined })]) {
+    bg.checkData(b, ok);
+    assert.equal(ok.ok, true);
+  }
+  const failed = run({ network: [{ method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 500, tab: 1 }] });
+  bg.checkData(b, failed);
+  assert.equal(failed.ok, false, '只抓到失败的返回（HTTP 500）不算拿到数据');
+  const gw = run({ network: [{ method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 200, op: 'op=other' }] });
+  bg.checkData({ recording: { apis: [{ ...BILL, newTab: true, op: 'op=bill' }] } }, gw);
+  assert.equal(gw.ok, false, '网关式接口：同一地址别的操作不算抓到');
+  const noDocs = run();
+  bg.checkData({ recording: { apis: [{ ...BILL, newTab: true, title: undefined }] } }, noDocs);
+  assert.equal(noDocs.ok, true, '没写说明的脚本不判断（不知道要取哪个）');
+  const init = run();
+  bg.checkData({ recording: { steps: [{ type: 'navigate' }, { type: 'click' }], apis: [{ ...BILL, triggeredBy: [1] }] } }, init);
+  assert.equal(init.ok, true, '页面一打开就发的初始化接口不算（复用开着的页面时本来就不会再发）');
+  const byClick = run();
+  bg.checkData({ recording: { steps: [{ type: 'navigate' }, { type: 'click' }], apis: [{ ...BILL, triggeredBy: [2] }] } }, byClick);
+  assert.equal(byClick.ok, false, '点了查询才发的要抓到');
+  const dl = run();
+  bg.checkData({ recording: { apis: [{ ...BILL, newTab: true, download: true }] } }, dl);
+  assert.equal(dl.ok, true, '下载类的抓包里没有，不判断');
+});
+
+test('background: 只让页面自己发——接口只在新开的标签页里发：重做主标签页那一步后从新标签页里抓；改参数明说改不了；新标签页里的步骤直接在一个标签页里重做', async () => {
+  const bg = loadBackground([]);
+  const b = { name: '交易收入查询', params: {}, apiParams: {}, config: {}, recording: { startUrl: 'https://mms.pdd.test/home/', steps: KID_STEPS.slice(0, 2), apis: [] } };
+  const a = { ...BILL, newTab: true, triggerStep: 2, triggeredBy: [2] };
+  let got = null;
+  bg.runUi = async (item, only, opts) => {
+    got = { steps: only.recording.steps.map((s) => s.desc), dataCheck: opts.dataCheck, wait: typeof opts.waitCapture };
+    return { ok: true, completed: 2, responses: [], network: [
+      { method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 200, data: { success: true, old: 1 } },
+      { method: 'POST', url: 'https://cashier.pdd.test/templar/api/bill/queryBillStatistics', status: 200, tab: 1, data: { success: true, result: { income: 9 } } },
+    ] };
+  };
+  const r = await bg.triggerApi({ id: 'x' }, b, a, {}, {});
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(JSON.parse(JSON.stringify(r.data)), { success: true, result: { income: 9 } }, '取新开的标签页里发的那次');
+  assert.deepEqual(JSON.parse(JSON.stringify(got)), { steps: ['打开页面', '点击 链接 "对账中心"'], dataCheck: false, wait: 'function' }, '只是统计上报的 POST 不拦');
+  const changed = await bg.triggerApi({ id: 'x' }, b, a, { beginTime: 5 }, {});
+  assert.equal(changed.notSent, true);
+  assert.match(changed.error, /新开的标签页一打开就自动发的，参数改不了/);
+  assert.equal(changed.next.tool, 'run_recording');
+
+  // 新录的：新标签页里也有操作（点查询）。直接在一个标签页里打开账单页、点查询，参数照常改写
+  const b2 = { ...b, recording: { ...b.recording, steps: KID_STEPS } };
+  const a2 = { ...BILL, newTab: true, triggerStep: 5, triggeredBy: [5] };
+  let only = null;
+  bg.runUi = async (item, o) => { only = o.recording.steps; return { ok: true, completed: 2, responses: [{ step: 2, api: a2.name, status: 200, data: { success: true, result: 1 } }] }; };
+  const r2 = await bg.triggerApi({ id: 'x' }, b2, a2, { beginTime: 5 }, {});
+  assert.equal(r2.ok, true, r2.error);
+  assert.deepEqual(JSON.parse(JSON.stringify(only.map((s) => [s.desc, s.tab || 0, s.url || '']))), [['打开页面 账单', 0, 'https://cashier.pdd.test/main/bills?tab=4001'], ['点击 查询', 0, '']],
+    '从新标签页里最后打开的那一页开始，只做那个标签页里的步骤，不再经过新开标签页');
+});
+
+test('background: 录制中——录制标签页打开的新标签页里的操作、请求也记下来，标上是第几个新标签页；回放打开的标签页不算', async () => {
+  const bg = loadBackground([]);
+  const c = await bg.load();
+  c.state = { id: 'r1', recording: true, tabId: 5, childTabs: [22, 23], tabNos: { 22: 1, 23: 2 }, startUrl: 'https://mms.pdd.test/home/' };
+  c.events = [{ kind: 'step', type: 'navigate', id: 's0', ts: 1, url: 'https://mms.pdd.test/home/' }];
+  const bills = 'https://cashier.pdd.test/main/bills?tab=4001';
+  const kid = (id, url = bills, frameId = 0) => ({ tab: { id, url }, frameId, url });
+  const hi = await bg.handle({ type: 'hello', url: bills, title: '账单' }, kid(22));
+  assert.equal(hi.recording, true, '新标签页里也开着录制');
+  await bg.handle({ type: 'hello', url: bills, title: '账单' }, kid(22));
+  await bg.handle({ type: 'event', event: { kind: 'step', id: 'k1', ts: Date.now(), type: 'click', url: bills, target: { selectors: ['#q'], tag: 'button', text: '查询' } } }, kid(22));
+  await bg.handle({ type: 'event', event: { kind: 'step', id: 'k2', ts: Date.now(), type: 'click', url: 'https://cashier.pdd.test/f', target: { selectors: ['#x'], tag: 'button' } } }, kid(22, 'https://cashier.pdd.test/f', 3));
+  await bg.handle({ type: 'event', event: { kind: 'request', id: 'q1', ts: Date.now(), via: 'fetch', method: 'POST', url: 'https://cashier.pdd.test/api/bill/stat', requestHeaders: {}, requestBody: null,
+    status: 200, responseHeaders: { 'content-type': 'application/json' }, responseBody: { type: 'json', value: { success: true } } } }, kid(22));
+  const steps = c.events.filter((e) => e.kind === 'step');
+  assert.deepEqual(JSON.parse(JSON.stringify(steps.map((e) => [e.type, e.tab || 0]))), [['navigate', 0], ['navigate', 1], ['click', 1], ['click', 1]], '新标签页打开记一步（重复的 hello 不重记），里面的点击也记');
+  assert.equal(steps[3].frame.url, 'https://cashier.pdd.test/f', '新标签页里 iframe 的步骤记下框架');
+  const q = c.events.find((e) => e.kind === 'request');
+  assert.equal(q.tab, 1);
+  assert.equal(q.otherTab, true);
+  assert.equal((await bg.handle({ type: 'hello', url: bills, title: '账单' }, kid(99))).recording, false, '不是这次录制打开的标签页不录');
+  vm.runInContext('runningTabs', bg).add(23);
+  assert.equal((await bg.handle({ type: 'hello', url: bills, title: '账单' }, kid(23))).recording, false, '回放中的标签页不录');
+});
+
+test('background: 只让页面自己发——新标签页里也点过查询就重做那一步；新标签页里的步骤前面没有那一页的地址就不重做；被拦时报录制里的步骤号', async () => {
+  const bg = loadBackground([]);
+  bg.runUi = async (item, o) => ({ ok: true, completed: o.recording.steps.length, responses: [{ step: o.recording.steps.length, api: BILL.name, status: 200, data: { success: true } }] });
+  const b = { name: '交易收入查询', params: {}, apiParams: {}, config: {}, recording: { startUrl: 'https://mms.pdd.test/home/', steps: KID_STEPS, apis: [] } };
+  // 参数模板取自点「对账中心」新开那页一打开发的那次，但新标签页里也点过查询：重做查询，参数改得了
+  const r = await bg.triggerApi({ id: 'x' }, b, { ...BILL, newTab: true, triggerStep: 2, triggeredBy: [2, 5] }, { beginTime: 5 }, {});
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.trigger.step, 5);
+
+  const noPage = { ...b, recording: { ...b.recording, steps: [KID_STEPS[0], KID_STEPS[1], KID_STEPS[4]] } };
+  const r2 = await bg.triggerApi({ id: 'x' }, noPage, { ...BILL, newTab: true, triggerStep: 3, triggeredBy: [3] }, {}, {});
+  assert.equal(r2.notSent, true);
+  assert.match(r2.error, /没有那个页面的地址/);
+  assert.equal(r2.next.tool, 'run_recording');
+
+  const writes = { ...b, recording: { ...b.recording, steps: [...KID_STEPS.slice(0, 4), { type: 'click', desc: '点击 申请', tab: 1, sends: ['POST cashier.pdd.test/api/apply/submit'] }, KID_STEPS[4]] } };
+  const r3 = await bg.triggerApi({ id: 'x' }, writes, { ...BILL, newTab: true, triggerStep: 6, triggeredBy: [6] }, {}, {});
+  assert.equal(r3.notSent, true);
+  assert.match(r3.error, /要重做的第 5 步（点击 申请）/, '报的是录制里的第几步，不是第 0 步');
+});
+
+test('background: 录制中新开标签页按打开顺序编号，登记后补发录制状态；停止时一起交输入，编号表不留进脚本，继续录制接着往后排', async () => {
+  const sent = [];
+  const bg = loadBackground([]);
+  const orig = bg.chrome;
+  const own = { tabs: { sendMessage: async (tabId, msg) => { sent.push([tabId, msg.type, msg.recording]); return { ok: true }; }, query: async () => [], get: async (id) => ({ id, url: 'https://mms.pdd.test/home/', status: 'complete' }) } };
+  bg.chrome = new Proxy({}, { get: (t, k) => own[k] || orig[k] });
+  const c = await bg.load();
+  c.state = { id: 'r1', recording: true, tabId: 5, childTabs: [], startUrl: 'https://mms.pdd.test/home/' };
+  await bg.onTabCreated({ id: 22, openerTabId: 5 });
+  await bg.onTabCreated({ id: 23, openerTabId: 22 });
+  await bg.onTabCreated({ id: 30, openerTabId: 99 });
+  assert.deepEqual(JSON.parse(JSON.stringify(c.state.tabNos)), { 22: 1, 23: 2 }, '录制标签页（和它打开的）新开的按顺序编号，别的不算');
+  assert.ok(sent.some(([id, type, rec]) => id === 22 && type === 'state' && rec === true), '登记后补发录制状态');
+  sent.length = 0;
+  await bg.stop(c);
+  assert.ok([5, 22, 23].every((id) => sent.some(([t, type]) => t === id && type === 'flush')), '停止时主标签页和新标签页都交输入');
+  assert.equal(c.state.tabNos, undefined, '编号表（浏览器的标签页 id）不留进脚本');
+  assert.equal(c.state.tabSeq, 2);
+  c.state = { ...c.state, recording: true, tabId: 5, childTabs: [] };
+  await bg.onTabCreated({ id: 40, openerTabId: 5 });
+  assert.equal(c.state.tabNos[40], 3, '继续录制：编号接着往后排，不和之前的新标签页混');
+});
+
+test('只让页面自己发：一步里顺带发了 GraphQL mutation（操作名起得像查询）也拦下，不凭名字放过', async () => {
+  const events = [nav,
+    { kind: 'step', id: 's1', ts: 10, type: 'click', url: 'https://app.test/page', target: { selectors: ['#go'], tag: 'button', text: '查询' } },
+    req('r1', 20, 'POST', 'https://app.test/graphql', { requestBody: json({ operationName: 'ProductList', query: 'mutation ProductList { offline(id: 1) }' }) }),
+    req('r2', 30, 'POST', 'https://app.test/mms/list', { requestBody: json({ page: 1, crawlerInfo: 'x'.repeat(40) }) }),
+  ];
+  const out = E.build(events, {}, { startUrl: 'https://app.test/page' }, {}, {});
+  const step = out.bundle.recording.steps[1];
+  assert.deepEqual(JSON.parse(JSON.stringify(step.writes)), ['POST /graphql #op=ProductList']);
+  assert.equal(E.sideEffectApi('POST /graphql #op=ProductList'), false, '只看名字看不出来');
+  const bg = loadBackground([]);
+  let ran = false;
+  bg.runUi = async () => { ran = true; return { ok: true, completed: 2, responses: [] }; };
+  const a = { name: 'POST /mms/list', fn: 'list', method: 'POST', host: 'app.test', pathTemplate: '/mms/list', bodyType: 'json', params: { body: { page: 1 } }, toolArgs: [], pageGenerated: ['body.crawlerInfo'], triggerStep: 2, triggeredBy: [2] };
+  const r = await bg.triggerApi({ id: 'x' }, { name: 'g', params: {}, apiParams: {}, config: {}, recording: { startUrl: 'https://app.test/page', steps: out.bundle.recording.steps, apis: [a] } }, a, {}, {});
+  assert.equal(ran, false);
+  assert.equal(r.notSent, true);
+  assert.match(r.error, /graphql/);
+});
+
 test('只让页面自己发：要重做的步骤（包括前面的操作）会发看不出是查询的写接口时不自动做', async () => {
   for (const [m, p, w] of [['POST /goods/offline', true], ['POST /graphql #DeleteItem', true], ['POST /graphql #updateSku', true], ['POST /graphql', true],
     ['POST /graphql #ProductList', false], ['POST /graphql #op=ProductList', false], ['POST /graphql #op=RenameItem', true], ['POST /mms/list', false], ['POST erp.test/api/stat/summary?type=1', false], ['GET /api/list', false],
-    ['GET /api/order/cancelOrder', true], ['PUT /api/x', true], ['POST /api/batchOperate', true]]) {
+    ['GET /api/order/cancelOrder', true], ['PUT /api/x', true], ['POST /api/batchOperate', true],
+    // 打点、监控上报不算改动（拼多多每次点击都发）；带写操作词的照样算
+    ['POST mmstk.pinduoduo.com/t.gif #op=click', false], ['POST apm-a.pinduoduo.com/api/pmm/defined', false], ['POST xg.pinduoduo.com/xg/pfb/a2', false],
+    ['POST log.shop.test/api/upload', true], ['POST shop.test/api/goods/offline', true], ['POST shop.test/track/order/delete', true],
+    // 请求体的 path 字段当操作名时（页面路径）看不出查询，再看接口路径；操作名本身是写操作的照样算
+    ['POST /newjersy/api/mms/overlayCard/list #path=/home/', false], ['POST /gateway #path=/api/goods/update', true], ['POST /gateway #path=/home/', true],
+    ['POST /gateway/list #path=/goods/offline', true], ['POST shop.test/api/goods/collect', true], ['POST shop.test/api/monitor/rule', true], ['POST collect.shop.test/v1/e', true], ['POST track.erp.test/api/waybill/push', true],
+    ['POST stats.shop.test/v1/e', false], ['POST apm.shop.test/gw #op=saveRule', true]]) {
     assert.equal(E.sideEffectApi(m), p, m);
     void w;
   }

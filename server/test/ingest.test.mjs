@@ -43,11 +43,11 @@ test('config：发平台规则（首次启动写入的默认规则）', async ()
   const r = await send(c, '/api/v1/config', zhang.key);
   assert.equal(r.status, 200);
   const byId = Object.fromEntries(r.msg.platforms.map((p) => [p.id, p]));
-  assert.equal(r.msg.platforms.length, 12);
-  assert.deepEqual(byId.shein.hosts, ['shein.com', 'sheincorp.cn', 'sheincorp.com']);
+  assert.equal(r.msg.platforms.length, 13);
+  assert.deepEqual(byId.shein.hosts, ['shein.com', 'sheincorp.cn', 'sheincorp.com', 'geiwohuo.com']);
   assert.deepEqual(byId.temu.hosts, ['temu.com', 'kuajingmaihuo.com']);
   assert.equal(byId.amazon.hosts.length, 8);
-  for (const id of ['1688', 'taobao', 'aliexpress', 'tiktok', 'shopee', 'lazada', 'ozon', 'walmart', 'ebay']) assert.ok(byId[id], id);
+  for (const id of ['1688', 'taobao', 'pinduoduo', 'aliexpress', 'tiktok', 'shopee', 'lazada', 'ozon', 'walmart', 'ebay']) assert.ok(byId[id], id);
 });
 
 test('ingest：新的收下，重复的（同批、之前收过）回 duplicate，格式不对的进 rejected，不影响别的', async () => {

@@ -130,7 +130,7 @@ test('设置：保留期要是 0–36500 的整数；平台规则格式不对拒
   const cfg = await send(c, '/api/v1/config', p.key);
   assert.deepEqual(cfg.msg.platforms, saved.json.platforms);
   // 默认规则一直给得出来（「填入默认规则」用）
-  assert.equal((await admin(c, 'GET', '/admin/api/settings')).json.defaultPlatforms.length, 12);
+  assert.equal((await admin(c, 'GET', '/admin/api/settings')).json.defaultPlatforms.length, 13);
 });
 
 test('会话 12 小时过期；退出登录后 cookie 失效', async () => {

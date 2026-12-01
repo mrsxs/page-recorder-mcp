@@ -25,7 +25,16 @@ function unpackedExtensionId(p, platform = process.platform) {
 }
 // 打包的（crx）按公钥（DER）算
 const extensionIdOfKey = (pubDer) => idOfHash(pubDer);
+// manifest 里有 key（pack 打的 zip 解开、按已解压扩展加载的）：浏览器按 key 算 ID，不按路径
+function keyIdOf(dir) {
+  try {
+    const key = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).key;
+    return typeof key === 'string' && key ? extensionIdOfKey(Buffer.from(key, 'base64')) : '';
+  } catch (e) { return ''; }
+}
 function extensionIdsOf(dir) {
+  const byKey = keyIdOf(dir);
+  if (byKey) return new Set([byKey]);
   const out = new Set([unpackedExtensionId(path.resolve(dir))]);
   for (const real of [fs.realpathSync, fs.realpathSync.native]) {
     try { out.add(unpackedExtensionId(real(dir))); } catch (e) { /* 目录没了 */ }
@@ -280,6 +289,13 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
     try {
       fs.mkdirSync(fresh);
       for (const f of EXTENSION_FILES) copyTree(path.join(root, f), path.join(fresh, f));
+      // 原来的 manifest 带 key：新的也写上，扩展 ID 不变（换了 ID 脚本库就看不到了）
+      let oldKey;
+      try { oldKey = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).key; } catch (e) { /* 没有就不加 */ }
+      if (typeof oldKey === 'string' && oldKey) {
+        const m = JSON.parse(fs.readFileSync(path.join(fresh, 'manifest.json'), 'utf8'));
+        fs.writeFileSync(path.join(fresh, 'manifest.json'), JSON.stringify({ ...m, key: oldKey }, null, 2));
+      }
       const files = filesUnder(fresh).sort((a, b) => (a === 'manifest.json') - (b === 'manifest.json'));
       const done = [];
       try {
@@ -351,15 +367,27 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
       const dirs = [...new Set([...state.extensionDirs, path.join(home, 'page-recorder-extension')])].filter(updatableDir);
       const due = browsers.filter((b) => b.extensionId && (b.capabilities || []).includes('selfUpdate')
         && compareVersions(b.version, version) < 0 && state.attempts[b.instanceId] !== version);
-      const dirOf = (b) => dirs.find((d) => extensionIdsOf(d).has(b.extensionId));
+      // 按路径算 ID 的目录，ID 和目录一一对应，记下的就能用；带 key 的目录 ID 按 key 算，同一个包解到几处 ID 都一样，
+      // 每次都按浏览器资料里记的加载目录来认，认出不止一个就不自动覆盖
+      const resolved = new Map();
+      const dirOf = (b) => resolved.get(b.extensionId) || dirs.find((d) => !keyIdOf(d) && extensionIdsOf(d).has(b.extensionId));
       const tried = (id) => lookups.get(id) || { n: 0, next: 0 };
       const unknown = [...new Set(due.filter((b) => !dirOf(b)).map((b) => b.extensionId))].filter((id) => tried(id).n < 3 && Date.now() >= tried(id).next);
       if (unknown.length) {
-        for (const d of await unpackedDirsOf(await allRoots(), unknown)) {
-          if (dirs.includes(d) || !updatableDir(d) || !unknown.some((id) => extensionIdsOf(d).has(id))) continue;
-          dirs.push(d);
-          rememberExtensionDir(d); // 记下来，下次不用再找
-          log(`在浏览器资料里找到扩展目录：${d}`);
+        const roots = await allRoots();
+        for (const id of unknown) {
+          // 先看对上几个（按真实路径去重），只有一个时再看能不能写：不能写的那份也算一份，免得写了另一份、却让在用的这份重新加载
+          const real = (d) => { try { return fs.realpathSync(d); } catch (e) { return d; } };
+          const found = [...new Map((await unpackedDirsOf(roots, [id])).filter((d) => extensionIdsOf(d).has(id)).map((d) => [real(d), d])).values()];
+          if (found.length > 1) { log(`扩展 ${id} 在浏览器资料里对上了 ${found.length} 个目录（${found.join('、')}），认不出在用的是哪个，不自动更新`); continue; }
+          const d = found[0];
+          if (!d || !updatableDir(d)) continue;
+          resolved.set(id, d);
+          if (!dirs.includes(d)) {
+            dirs.push(d);
+            rememberExtensionDir(d); // 记下来，下次不用再找
+            log(`在浏览器资料里找到扩展目录：${d}`);
+          }
         }
       }
       const missing = unknown.filter((id) => !due.some((b) => b.extensionId === id && dirOf(b)));

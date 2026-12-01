@@ -348,7 +348,7 @@ function netEvent(r, c) {
     status: r.status || 0, statusText: r.statusText || '', responseHeaders: r.responseHeaders || {}, responseBody: null, noBody: true,
   };
   if (r.error) ev.error = r.error;
-  if (r.tabId !== c.state.tabId) ev.otherTab = true;
+  if (r.tabId !== c.state.tabId) { ev.otherTab = true; const k = recTabNo(c, r.tabId); if (k) ev.tab = k; }
   if (isDownload(r)) ev.download = fileNameOf(r.responseHeaders) || true;
   return ev;
 }
@@ -477,7 +477,7 @@ function setActionTitle(c) {
 }
 async function notifyTab(tabId, c, injectIfMissing) {
   const { maxBodyKB, maskPasswords, altExtract, recordScroll } = c.settings;
-  const msg = { type: 'state', recording: !!(c.state.recording && c.state.tabId === tabId), settings: { maxBodyKB, maskPasswords, altExtract, recordScroll }, counts: counts(c) };
+  const msg = { type: 'state', recording: !!(c.state.recording && (c.state.tabId === tabId || recTabNo(c, tabId))), settings: { maxBodyKB, maskPasswords, altExtract, recordScroll }, counts: counts(c) };
   try {
     await chrome.tabs.sendMessage(tabId, msg, { frameId: 0 });
     chrome.tabs.sendMessage(tabId, msg).catch(() => {}); // 页面里的 iframe 也要知道录制状态
@@ -543,7 +543,9 @@ async function stop(c) {
   const promise = (async () => {
     // 页面里还没提交的输入（键入后不到 1.5 秒就在弹窗里点了「停止」）：趁还算在录制中先让它交上来。
     // 只等顶层或最先回话的那个框架，其余框架靠下面那 350 毫秒；页面里是旧版脚本（不认这条消息）就不等
-    if (c.state.tabId != null) await Promise.race([chrome.tabs.sendMessage(c.state.tabId, { type: 'flush' }).catch(() => null), sleep(800)]);
+    // 新开的标签页里也在录：一起让它们交上来，共用这 800 毫秒
+    const flushTabs = [c.state.tabId, ...(c.state.childTabs || [])].filter((id) => id != null);
+    if (flushTabs.length) await Promise.race([Promise.all(flushTabs.map((id) => chrome.tabs.sendMessage(id, { type: 'flush' }).catch(() => null))), sleep(800)]);
     if (gen !== recGen) return;
     // 刚结束的请求：页面钩子的那条可能还在路上，等一下再对账，免得补记成没有返回内容的
     await sleep(350);
@@ -555,12 +557,16 @@ async function stop(c) {
     clearSecrets();
     recentResponses.length = 0;
     const tabId = c.state.tabId;
-    for (const id of c.state.childTabs || []) chrome.tabs.sendMessage(id, { type: 'capture', on: false }).catch(() => {});
-    c.state = { ...c.state, recording: false, stoppedAt: Date.now(), childTabs: [] };
+    const kidTabs = c.state.childTabs || [];
+    for (const id of kidTabs) chrome.tabs.sendMessage(id, { type: 'capture', on: false }).catch(() => {});
+    // 新标签页的编号表里是浏览器的标签页 id，不留进脚本；只记用到第几个了，继续录制时接着往后排
+    const tabSeq = (c.state.tabSeq || 0) + Object.keys(c.state.tabNos || {}).length;
+    c.state = { ...c.state, recording: false, stoppedAt: Date.now(), childTabs: [], tabNos: undefined, tabSeq: tabSeq || undefined };
     await persist(true);
     if (gen !== recGen) return;
     setBadge(false);
     if (tabId != null) notifyTab(tabId, c, false);
+    for (const id of kidTabs) notifyTab(id, c, false); // 新开的标签页里也在录：一起停
     await syncLibrary(c); // 停止后自动存入脚本库
     // 等原始请求写进上报队列再返回：停止后扩展更新、浏览器关掉也不丢（快照：停止后马上清空、重新录制也不影响）
     await reportRequests({ state: { ...c.state }, events: c.events.slice(), aiDocs: c.aiDocs }).catch((e) => console.warn('[上报] 记不下这次录制的请求：', e));
@@ -755,7 +761,7 @@ async function saveDocsTo(c, ref, docs) {
   }
   const found = await getLibItem(c, ref);
   if (found.id === c.state.id) return saveDocsTo(c, 'current', docs);
-  return withLock('lib:' + found.id, async () => {
+  const res = await withLock('lib:' + found.id, async () => {
     const item = await getLibItem(c, found.id); // 排队期间可能被共享来的更新换过：重新读
     item.aiDocs = mergeDocs(item.aiDocs, docs);
     if (!item.state.name && item.aiDocs.title) item.name = item.aiDocs.title;
@@ -765,6 +771,9 @@ async function saveDocsTo(c, ref, docs) {
     bridgeNotify('libraryChanged');
     return { ok: true, id: item.id };
   });
+  // 改了说明也是新的一版：和存进脚本库一样报给中心（上报开着才报），团队里收过的看到「有更新」
+  await reportScriptSoon(found.id).catch((e) => console.warn('[上报] 记不下这条脚本：', e));
+  return res;
 }
 
 // ======================= 在浏览器中执行 =======================
@@ -1558,6 +1567,7 @@ async function runUi(item, b, opts, calibrateNames, required) {
   const { tabId, created } = picked;
   const runId = uid();
   runningTabs.add(tabId);
+  const kids = { root: tabId, list: [], at: new Map(), used: new Map(), entered: new Set() }; // 这次回放里新开的标签页（按打开顺序），见 chrome.tabs.onCreated
   // 真实输入：连上调试接口后，页面里的点击、输入、按键都由浏览器真实产生；连不上就用合成事件
   // 这次回放允许设进文件框的文件：上传参数里给的路径（| 分隔）；没传这个参数就是用户在这台电脑的弹窗里给它存的默认路径
   // （默认路径只留在本机：导出、共享、导入、恢复备份时都会去掉，别人给的录制里带不进来）
@@ -1565,12 +1575,13 @@ async function runUi(item, b, opts, calibrateNames, required) {
   const wantReal = (await load().catch(() => ({ settings: {} }))).settings.realInput !== false && opts.realInput !== false;
   let real = false;
   // 按所在框架把步骤切成几段：顶层页面的连续步骤一段，同一个 iframe 里的连续步骤一段，依次在对应框架里执行
+  // 录制时在新开的标签页里做的步骤（tab: k）单独成段，到这次回放新开的对应标签页里做
   const segs = [];
   b.recording.steps.forEach((s, i) => {
-    const key = s.frame ? s.frame.url : '';
+    const key = `${s.tab || 0}|${s.frame ? s.frame.url : ''}`;
     const last = segs[segs.length - 1];
     if (last && last.key === key) { last.to = i + 1; last.allOptional = last.allOptional && !!s.optional; }
-    else segs.push({ key, frame: s.frame || null, from: i, to: i + 1, allOptional: !!s.optional });
+    else segs.push({ key, tab: s.tab || 0, frame: s.frame || null, from: i, to: i + 1, allOptional: !!s.optional });
   });
   const total = { ok: true, total: b.recording.steps.length, completed: 0, extracted: {}, responses: [], log: [], input: 'synthetic', tab: Object.assign({ id: tabId, reused: !created }, created && why.reason ? { newBecause: why.reason } : {}) };
   let skip = false; // 可选步骤组的跳过状态，跨段传递
@@ -1578,6 +1589,7 @@ async function runUi(item, b, opts, calibrateNames, required) {
   const verdicts = {}; // 各段校准结果汇总：有一段对不上就是对不上，有一段没看清就不算校准过
   const details = [];
   try {
+    replayKids.set(runId, kids);
     // 连调试接口放在 try 里：之后任何异常都会在 finally 里断开
     real = wantReal ? await attachReal(tabId, runId, uploadFiles, recordedDialogs(b)) : false;
     config.realInput = real;
@@ -1588,8 +1600,40 @@ async function runUi(item, b, opts, calibrateNames, required) {
       const key = runId + '.' + si; // 断点按“这次回放的第几段”归档，避免上一段迟到的断点混进来
       activeRuns.add(key);
       let r;
+      let segTab = tabId;
+      let segCfg = config;
+      let segRun = seg;
+      if (seg.tab) {
+        const kid = await kidTab(kids, seg.tab, b.recording.steps[seg.from], deadline);
+        if (!kid || kid.ambiguous) {
+          total.ok = false;
+          total.error = kid ? `第 ${seg.from + 1} 步录制时是在前面的操作新开的标签页里做的，这次同时有 ${kid.ambiguous} 个新开的标签页，分不清是哪个，没往下做（别在回放用的标签页里点开别的页面）`
+            : `第 ${seg.from + 1} 步录制时是在前面的操作新开的标签页里做的，这次等了 ${KID_WAIT / 1000} 秒没有新标签页打开（页面可能改成在当前标签页打开，或者弹出窗口被浏览器拦了）`;
+          break;
+        }
+        segTab = kid.id;
+        // 第一次到这个新标签页：开头的「打开页面」是站点自己打开、跳转的（auth?ticket=一次性票据 → 账单页），不照录制时的地址再打开。
+        // 中间的跳转在同一站点就算走过了；最后一个要和现在的页面对上（同一路径）才算到了，对不上交给回放引擎按地址去
+        const steps = b.recording.steps;
+        let k = seg.from;
+        if (!kids.entered.has(seg.tab)) {
+          kids.entered.add(seg.tab);
+          const isNav = (x) => x && (x.type === 'navigate' || x.type === 'url');
+          while (k < seg.to && isNav(steps[k]) && siteOf(kid.url) && siteOf(kid.url) === siteOf(steps[k].url)
+            && (isNav(steps[k + 1]) && k + 1 < seg.to ? true : pathKey(kid.url) === pathKey(steps[k].url))) {
+            total.log.push({ step: k + 1, desc: steps[k].desc, ok: true, tab: seg.tab, opened: PR_EXPORTER.maskUrl(kid.url, true) });
+            k++;
+          }
+        }
+        total.completed = k;
+        if (k >= seg.to) continue;
+        segRun = Object.assign({}, seg, { from: k });
+        if (wantReal && !realTabs.has(segTab)) await attachReal(segTab, runId, uploadFiles, recordedDialogs(b));
+        segCfg = Object.assign({}, config, { realInput: !!(realTabs.get(segTab) && realTabs.get(segTab).runId === runId) });
+        if (segCfg.realInput && !segRun.frame) total.input = 'real';
+      }
       try {
-        r = await runSegment(tabId, key, b, params, apiParams, config, seg, si === 0 && (created || navigated) ? b.recording.startUrl : null, skip, deadline);
+        r = await runSegment(segTab, key, b, params, apiParams, segCfg, segRun, si === 0 && (created || navigated) ? b.recording.startUrl : null, skip, deadline);
       } catch (e) {
         // 超时、页面一直没准备好：把这一段已经做完的步骤（最新断点）带回去，AI 才知道提交类的步骤做没做
         const prog = replayProgress.get(key);
@@ -1678,6 +1722,9 @@ async function runUi(item, b, opts, calibrateNames, required) {
       await drainCapture(cap);
       total.network = cap.list.slice().sort((x, y) => x.ts - y.ts);
     }
+    // 页面操作都做完了，可这条脚本要取的接口（有说明、不是无关的、查询类的）一个都没抓到，页面上也没提取到内容：不算成功，明说
+    // （点了新开标签页的链接、页面换了接口、数据没加载出来都会这样；让页面自己发某个接口时由 triggerApi 自己判断）
+    if (opts.dataCheck !== false) checkData(b, total);
     return total;
   } finally {
     stopNavWatch();
@@ -1689,7 +1736,83 @@ async function runUi(item, b, opts, calibrateNames, required) {
     runningTabs.delete(tabId);
     for (const k of [...activeRuns]) if (k.startsWith(runId + '.')) { activeRuns.delete(k); replayProgress.delete(k); }
     if (created && !keep) chrome.tabs.remove(tabId).catch(() => {});
+    // 这次回放新开的标签页：抓完了就关掉（keepTab 时留着）。回放跑在用户指定的标签页里时，只关回放用到的
+    // （用户自己在那一页点开的不动）
+    replayKids.delete(runId);
+    const usedKids = new Set(kids.used.values());
+    for (const id of kids.list) {
+      if (realTabs.has(id) && realTabs.get(id).runId === runId) {
+        const st = await detachReal(id);
+        if (st && st.dialogs.length) total.dialogs = (total.dialogs || []).concat(st.dialogs);
+      }
+      stopCapture(id);
+      runningTabs.delete(id);
+      if (!opts.keepTab && (usedKids.has(id) || !opts.tabId)) chrome.tabs.remove(id).catch(() => {});
+    }
   }
+}
+function checkData(b, total) {
+  if (!total.ok || !total.network || total.network.length >= CAPTURE_MAX || Object.keys(total.extracted || {}).length) return; // 抓满了说不准
+  const steps = b.recording.steps || [];
+  const byAction = (a) => a.newTab || (a.triggeredBy || []).some((n) => steps[n - 1] && steps[n - 1].type !== 'navigate' && steps[n - 1].type !== 'url');
+  // 只看操作之后（点查询、新开的页面里）才发的、页面钩子抓得到的查询接口：页面一打开就发的初始化接口，复用开着的页面时本来就不会再发；
+  // 下载、JSONP、浏览器层面补记的抓包里没有
+  const want = (b.recording.apis || []).filter((a) => !a.ignore && (a.title || a.description) && !PR_EXPORTER.sideEffectApi(a.name)
+    && !a.download && !a.jsonp && (!a.via || a.via === 'fetch' || a.via === 'xhr') && byAction(a));
+  // 只算成功拿到的（HTTP 2xx、没报错）
+  const okRes = (x) => !x.error && Number(x.status) >= 200 && Number(x.status) < 300;
+  const seen = (a) => (total.responses || []).some((x) => x.api === a.name && okRes(x)) || total.network.some((x) => x.method === a.method && apiUrlOk(a, x.url) && (x.op || '') === (a.op || '') && okRes(x));
+  if (!want.length || want.some(seen)) return;
+  total.ok = false;
+  total.noData = want.slice(0, 8).map((a) => a.fn || a.name);
+  total.error = `页面操作都做完了（${total.completed}/${total.total} 步），但没抓到这条脚本要取数据的接口（${want.slice(0, 3).map((a) => a.title || a.fn || a.name).join('、')}${want.length > 3 ? ' 等' : ''}）：页面可能没加载出数据、换了接口，或者数据在没录到的页面里。操作已经做过了，提交类的不要因此重做`;
+}
+// 同一个页面（不比查询参数）：源 + 路径 + hash 路由
+const pathKey = (u) => { try { const x = new URL(u); return x.origin + x.pathname + x.hash.split('?')[0]; } catch (e) { return ''; } };
+// 回放中新开的标签页：runId → { root, list（按打开顺序）, used（录制时的第几个 → 这次的标签页）, entered（到过的） }
+const replayKids = new Map();
+const KID_WAIT = 20000;
+// 录制时的第 k 个新标签页对应这次回放新开的哪个：按打开顺序取还没用过的，和这一步的页面同一站点的优先（多弹了个别的页面也不会认错）。
+// 第一次出现候选后再等 1.5 秒看还有没有别的：同时冒出几个同站点的（用户在回放的标签页里也点开了一个）就分不清，返回 { ambiguous: 个数 }。
+// 等它加载完，返回 chrome.tabs 的标签页；等不到返回 null。等待都算在 KID_WAIT 和回放剩下的时间里
+async function kidTab(kids, k, step, deadline) {
+  const want = step && typeof step.url === 'string' ? siteOf(step.url) : '';
+  const until = Math.min(deadline, Date.now() + KID_WAIT);
+  let firstSeen = 0;
+  while (Date.now() < until) {
+    let id = kids.used.get(k);
+    if (id != null && !(await chrome.tabs.get(id).catch(() => null))) { kids.used.delete(k); id = null; } // 被关掉了：重新找
+    if (id == null) {
+      const taken = new Set(kids.used.values());
+      const free = [];
+      for (const x of kids.list) {
+        if (taken.has(x)) continue;
+        const t = await chrome.tabs.get(x).catch(() => null);
+        if (t && /^https?:/i.test(t.pendingUrl || t.url || '')) free.push(t); // 还是空白页（about:blank）的先不认，等它跳过去
+      }
+      if (free.length && !firstSeen) firstSeen = Date.now();
+      const settled = firstSeen && (Date.now() - firstSeen >= 1500 || Date.now() + 300 >= until);
+      if (settled) {
+        const same = want ? free.filter((t) => siteOf(t.pendingUrl || t.url || '') === want) : [];
+        if (same.length > 1) return { ambiguous: same.length };
+        let hit = same[0] || null;
+        if (!hit && (!want || Date.now() - firstSeen > 5000)) {
+          if (free.length > 1) return { ambiguous: free.length };
+          hit = free[0] || null;
+        }
+        if (hit) { id = hit.id; kids.used.set(k, id); }
+      }
+    }
+    if (id != null) {
+      await waitTabComplete(id, Math.max(50, until - Date.now())).catch(() => {});
+      const t = await chrome.tabs.get(id).catch(() => null);
+      if (t) return t;
+      kids.used.delete(k); // 等的时候被关了：剩下的时间里接着找
+      continue;
+    }
+    await sleep(300);
+  }
+  return null;
 }
 // ---------- 回放期间全量抓包 ----------
 // 回放标签页里所有框架（包括整页跳转后的新页面、跨域 iframe）发出的 fetch / XHR 及返回，
@@ -1724,9 +1847,11 @@ function addCapture(cap, ev, sender) {
   const size = data == null ? 0 : (typeof data === 'string' ? data.length : JSON.stringify(data).length);
   if (cap.bytes + size > CAPTURE_BYTES) data = '(总量过大，已省略)';
   else cap.bytes += size;
+  const tab = cap.kids && sender.tab ? cap.kids.indexOf(sender.tab.id) + 1 : 0; // 回放中新开的第几个标签页里发的
+  const op = PR_EXPORTER.opOf(ev.requestBody); // 网关式接口请求体里的操作（同一地址不同操作是不同接口）
   cap.list.push({
-    ts: ev.ts, method: ev.method, url: ev.url, status: ev.status, error: ev.error,
-    frame: sender.frameId ? PR_EXPORTER.maskUrl(sender.url, true) : undefined, type: rb ? rb.type : null, truncated: !!(rb && rb.truncated), data,
+    ts: ev.ts, method: ev.method, url: ev.url, op: op || undefined, status: ev.status, error: ev.error,
+    frame: sender.frameId ? PR_EXPORTER.maskUrl(sender.url, true) : undefined, tab: tab || undefined, type: rb ? rb.type : null, truncated: !!(rb && rb.truncated), data,
   });
 }
 // 要打开的页面地址带会过期的参数（令牌、签名、票据、时间戳、录制时打了码的）：先找浏览器里开着的同一页面，
@@ -2038,6 +2163,16 @@ function argsToSections(a, args) {
   }
   return out;
 }
+// 抓到的请求地址是不是这个接口：主机、路径模板、路由参数都对上（方法由调用方比）
+function apiUrlOk(a, url) {
+  try {
+    const u = new URL(url);
+    const A = String(a.pathTemplate || '').split('/');
+    const B = u.pathname.split('/');
+    return u.host === a.host && A.length === B.length && A.every((x, i) => /^\{.+\}$/.test(x) || x === B[i])
+      && Object.entries(a.route || {}).every(([k, v]) => u.searchParams.getAll(k).join(',') === String(v));
+  } catch (e) { return false; }
+}
 // 接口带页面每次现算的反爬串（拼多多 anti-content / crawlerInfo 这类）：不直接请求，只重做发出它的那一步
 // （点「查询」「翻页」；页面一打开就发的就重新打开那个页面），由页面自己组请求、现算反爬串，
 // 发出前在页面里按调用参数改写业务字段。比整段回放快；做不到时返回 next，告诉 AI 改用整段页面回放
@@ -2058,8 +2193,16 @@ async function triggerApi(item, b, a, args, opts) {
   const inFrame = base !== null && !isNav(steps[base]) ? !!steps[base].frame : !!a.hostUrl;
   const acts = (a.triggeredBy || []).map(at).filter((i) => i !== null && !isNav(steps[i]) && !!steps[i].frame === inFrame);
   let trig = base !== null && !isNav(steps[base]) ? base : acts.pop();
-  // 页面前置：这一步前面最后一次打开 / 切换到的顶层页面（单页应用的路由变化也算）的步骤下标，没有就是 -1（起始页面）
-  const navBefore = (i) => { for (let k = i - 1; k >= 0; k--) if (isNav(steps[k]) && !steps[k].frame && steps[k].url) return k; return -1; };
+  // 接口只在新开的标签页里发过、录制时在新标签页里也点过查询这类：重做新标签页里那一步（参数改得了），不重做打开新标签页的那一步
+  if (a.newTab && trig != null && !(steps[trig] && steps[trig].tab)) {
+    const kidActs = (a.triggeredBy || []).map(at).filter((i) => i !== null && !isNav(steps[i]) && steps[i].tab);
+    if (kidActs.length) trig = kidActs.pop();
+  }
+  // 页面前置：这一步前面最后一次打开 / 切换到的顶层页面（单页应用的路由变化也算）的步骤下标，没有就是 -1（起始页面）。
+  // 录制时在新开的标签页里做的（tab: k）只看同一个标签页里的；重做时直接在一个标签页里打开那一页，不再经过新开标签页
+  const tabOf = (s) => (s && s.tab) || 0;
+  const oneTab = (s) => { if (!s.tab) return s; const o = { ...s }; delete o.tab; return o; };
+  const navBefore = (i) => { for (let k = i - 1; k >= 0; k--) if (isNav(steps[k]) && !steps[k].frame && steps[k].url && tabOf(steps[k]) === tabOf(steps[i])) return k; return -1; };
   const openAt = (k) => (k >= 0 ? { type: 'navigate', url: steps[k].url, desc: steps[k].desc || '打开页面', jump: true }
     : { type: 'navigate', url: b.recording.startUrl, desc: '打开起始页面', jump: true });
   let plan;
@@ -2067,7 +2210,14 @@ async function triggerApi(item, b, a, args, opts) {
     // 打开那一页后，把从那里到这一步之间的操作（填日期、选筛选条件、切标签）也照录制做一遍，再做这一步：
     // 页面只按和录制值不同的字段改写，跳过前面的操作，没传的条件就成了页面默认值（日期可能是空的），结果却当成功
     const k = navBefore(trig);
-    plan = { stepNo: trig + 1, fresh: false, steps: [openAt(k), ...steps.slice(k + 1, trig + 1)] };
+    if (k < 0 && tabOf(steps[trig])) {
+      return Object.assign(head, { ok: false, rejected: true, notSent: true, next,
+        error: `接口 ${a.name} 是在新开的标签页里第 ${trig + 1} 步（${steps[trig].desc || ''}）发的，录制里没有那个页面的地址，没法直接在一个标签页里重做。请用 run_recording mode="ui" 整段回放` });
+    }
+    // nums：每一步在录制里是第几步（打开起始页面是 0），出错时按它报
+    const kept = [];
+    for (let i = k + 1; i <= trig; i++) if (tabOf(steps[i]) === tabOf(steps[trig])) kept.push(i);
+    plan = { stepNo: trig + 1, fresh: false, steps: [openAt(k), ...kept.map((i) => oneTab(steps[i]))], nums: [k + 1, ...kept.map((i) => i + 1)] };
   } else {
     // 页面加载时就发的：请求在回放能改写之前就发出去了，参数改不了
     if (changed) {
@@ -2075,16 +2225,23 @@ async function triggerApi(item, b, a, args, opts) {
         error: `接口 ${a.name} 是页面一打开就自动发的，带页面现算的反爬串，参数改不了（页面加载时的请求来不及改写）。改条件请用 run_recording mode="ui"，通过 params 改页面上的控件` });
     }
     const navAt = (a.triggeredBy || []).map(at).filter((i) => i !== null && isNav(steps[i]) && !steps[i].frame).pop();
-    plan = { stepNo: navAt == null ? 0 : navAt + 1, fresh: true, pageLoad: true, steps: [navAt == null ? openAt(-1) : Object.assign({}, steps[navAt], { type: 'navigate', jump: true })] };
+    plan = { stepNo: navAt == null ? 0 : navAt + 1, fresh: true, pageLoad: true, steps: [navAt == null ? openAt(-1) : oneTab(Object.assign({}, steps[navAt], { type: 'navigate', jump: true }))] };
+  }
+  // 接口只在录制中新开的标签页里发过、发出它的却是主标签页里的一步（点「对账中心」新开一页，那一页一打开就发）：
+  // 重做这一步后从新开的标签页里抓它；那一页一打开就发，参数改不了
+  const viaKid = !!a.newTab && !plan.pageLoad && !tabOf(steps[trig]);
+  if (viaKid && changed) {
+    return Object.assign(head, { ok: false, rejected: true, notSent: true, next,
+      error: `接口 ${a.name} 是第 ${plan.stepNo} 步（${steps[trig].desc || ''}）新开的标签页一打开就自动发的，参数改不了（新页面加载时的请求来不及改写）。要按条件查，请重新录制：在新开的页面里也操作一遍（选条件、点查询），新标签页里的操作也会录下来；或者用 run_recording mode="ui" 拿页面默认条件的数据` });
   }
   // 要重做的步骤里还顺带发了会改动数据的接口（点“删除”后页面刷新列表）：重做会把那个操作再做一遍，不自动做，也不给能直接照着调的 next。
   // 看不出是查询的（不带 delete、submit 这类词的 POST、GraphQL 的 mutation）也算，宁可拦下
   // （打开页面不算：用户每次打开那一页都会这样发）
-  const risky = (s) => (isNav(s) ? [] : (s.sends || []).filter((n) => n !== a.name && PR_EXPORTER.sideEffectApi(n)));
+  const risky = (s) => (isNav(s) ? [] : [...new Set([...(s.sends || []).filter((n) => n !== a.name && PR_EXPORTER.sideEffectApi(n)), ...(s.writes || []).filter((n) => n !== a.name)])]);
   const writer = plan.steps.find((s) => risky(s).length);
   if (writer) {
     return Object.assign(head, { ok: false, rejected: true, notSent: true,
-      error: `发出 ${a.name} 要重做的第 ${steps.indexOf(writer) + 1} 步（${writer.desc || ''}）还会发可能改动数据的接口（${risky(writer).slice(0, 3).join('、')}），重做会把那个操作再做一遍，没有自动执行。请先问用户，确认可以再做一遍后用 run_recording mode="ui"` });
+      error: `发出 ${a.name} 要重做的第 ${plan.nums ? plan.nums[plan.steps.indexOf(writer)] : steps.indexOf(writer) + 1} 步（${writer.desc || ''}）还会发可能改动数据的接口（${risky(writer).slice(0, 3).join('、')}），重做会把那个操作再做一遍，没有自动执行。请先问用户，确认可以再做一遍后用 run_recording mode="ui"` });
   }
   // 只改写这一个接口（别的接口不动）
   const only = Object.assign({}, b, {
@@ -2092,22 +2249,15 @@ async function triggerApi(item, b, a, args, opts) {
     recording: Object.assign({}, b.recording, { startUrl: plan.steps[0].url || b.recording.startUrl, steps: plan.steps }),
   });
   const out = Object.assign(head, { trigger: { step: plan.stepNo, desc: plan.steps[plan.steps.length - 1].desc || '' } });
-  // 抓到的请求是不是这个接口：方法、主机、路径模板、路由参数都对上
-  const pathOk = (url) => {
-    try {
-      const u = new URL(url);
-      const A = a.pathTemplate.split('/');
-      const B = u.pathname.split('/');
-      return u.host === a.host && A.length === B.length && A.every((x, i) => /^\{.+\}$/.test(x) || x === B[i])
-        && Object.entries(a.route || {}).every(([k, v]) => u.searchParams.getAll(k).join(',') === String(v));
-    } catch (e) { return false; }
-  };
+  const pathOk = (url) => apiUrlOk(a, url);
+  const fromKid = plan.pageLoad || viaKid; // 从抓到的请求里找（页面一打开就发的、新开的标签页里发的）
+  const matches = (x) => x.method === a.method && x.status && pathOk(x.url) && (x.op || '') === (a.op || '') && (!viaKid || x.tab);
 
   let r;
   try {
     // 桥接等 call 的结果最多 90 秒：页面加载、注入、收尾都要时间，留足余量，超时前自己先结束
     r = await runUi(item, only, Object.assign({}, opts, { params: opts.params || {}, apiParams, fresh: plan.fresh, config: Object.assign({}, opts.config, { strictWait: true }),
-      waitCapture: plan.pageLoad && !a.op ? (x) => x.method === a.method && x.status && pathOk(x.url) : undefined, timeout: Math.max(10000, Math.min(55000, (opts.deadline || Date.now() + 55000) - Date.now())) }), null, null);
+      dataCheck: false, waitCapture: fromKid ? matches : undefined, timeout: Math.max(10000, Math.min(55000, (opts.deadline || Date.now() + 55000) - Date.now())) }), null, null);
   } catch (e) {
     // 说不准那一步做没做（提交类的可能已经生效）：不给能直接重跑的 next
     return Object.assign(out, { ok: false, unknown: true, error: `让页面自己发没有完成：${(e && e.message) || e}。结果未知，先查询确认，再决定要不要用 run_recording mode="ui" 重来` });
@@ -2117,7 +2267,7 @@ async function triggerApi(item, b, a, args, opts) {
   if (r.startPage) out.page = r.startPage;
   // 返回只认这一步等到的这个接口；页面一打开就发的，从这次重新打开后抓到的请求里按方法、路径、路由参数找（pathOk）
   const fromStep = (r.responses || []).filter((x) => x.api === a.name && x.step === plan.steps.length).pop();
-  const hit = fromStep || (plan.pageLoad && !a.op ? (r.network || []).filter((x) => x.method === a.method && pathOk(x.url) && x.status).pop() : null);
+  const hit = fromStep || (fromKid ? (r.network || []).filter(matches).pop() : null);
   if (!hit) {
     const trigDone = (r.completed || 0) >= plan.steps.length;
     const notReached = (r.completed || 0) < plan.steps.length - 1;
@@ -2240,6 +2390,7 @@ async function mergeRecordings(c, p) {
   c.libIndex = [libEntryOf(item), ...c.libIndex];
   await chrome.storage.local.set({ ['lib:' + id]: item, libIndex: c.libIndex });
   bridgeNotify('libraryChanged');
+  await reportScriptSoon(id).catch((e) => console.warn('[上报] 记不下这条脚本：', e)); // 合并出来的新脚本和录的一样报给中心
   const s = recordingSummary(item);
   return { ok: true, id, name: s.name, steps: s.steps, params: s.params };
 }
@@ -2966,16 +3117,18 @@ async function handleMessage(msg, sender) {
       !sender.url?.startsWith(chrome.runtime.getURL('popup/popup.html') + '?')) {
     if (!CONTENT_MESSAGES.has(msg.type)) return { error: '未授权的消息' };
     if (['updateEvent', 'secret', 'stop'].includes(msg.type) &&
-        (!c.state.recording || c.state.tabId !== sender.tab.id)) return { error: '当前标签页未在录制' };
+        !recordingTab(c, sender.tab.id)) return { error: '当前标签页未在录制' };
   }
   switch (msg.type) {
     case 'hello': {
-      const rec = !!(c.state.recording && sender.tab && sender.tab.id === c.state.tabId);
+      // 录制中的标签页打开的新标签页（第 k 个）也照样录：操作记下 tab: k，回放时到回放中新开的第 k 个标签页里做
+      const tabNo = sender.tab && !runningTabs.has(sender.tab.id) ? recTabNo(c, sender.tab.id) : 0;
+      const rec = !!(c.state.recording && sender.tab && (sender.tab.id === c.state.tabId || tabNo));
       const capture = !!(sender.tab && (captures.has(sender.tab.id) || (c.state.recording && (c.state.childTabs || []).includes(sender.tab.id))));
       if (rec && sender.frameId === 0) { // iframe 加载不算一步，只记顶层页面的跳转
         const last = lastStep(c);
-        const dup = last && last.url === msg.url && (last.type === 'navigate' || Date.now() - last.ts < 1500) && Date.now() - last.ts < 3000;
-        if (!dup) addEvent(c, { kind: 'step', type: 'navigate', id: uid(), ts: Date.now(), url: msg.url, title: msg.title });
+        const dup = last && last.url === msg.url && (last.tab || 0) === tabNo && (last.type === 'navigate' || Date.now() - last.ts < 1500) && Date.now() - last.ts < 3000;
+        if (!dup) addEvent(c, Object.assign({ kind: 'step', type: 'navigate', id: uid(), ts: Date.now(), url: msg.url, title: msg.title }, tabNo ? { tab: tabNo } : {}));
       }
       const { maxBodyKB, maskPasswords, altExtract, recordScroll } = c.settings;
       return { recording: rec, capture, settings: { maxBodyKB, maskPasswords, altExtract, recordScroll }, counts: counts(c) };
@@ -2985,9 +3138,11 @@ async function handleMessage(msg, sender) {
       if (!ev || typeof ev !== 'object' || !sender.tab || (ev.kind !== 'step' && ev.kind !== 'request') ||
           !Number.isFinite(ev.ts) || typeof ev.id !== 'string' || ev.id.length > 128) return { ignored: true };
       if (!c.state.recording || !sender.tab || sender.tab.id !== c.state.tabId) {
-        // 录制中的标签页打开的新标签页（详情页、导出页）：只收请求，不记操作
-        if (c.state.recording && sender.tab && (c.state.childTabs || []).includes(sender.tab.id)) {
-          if (ev.kind === 'request') await ingestRequest(c, Object.assign(senderUrls(ev, sender), { otherTab: true }));
+        // 录制中的标签页打开的新标签页（详情页、导出页、对账中心）：请求和操作都记，标上是第几个新标签页
+        const tabNo = c.state.recording && !runningTabs.has(sender.tab.id) ? recTabNo(c, sender.tab.id) : 0;
+        if (tabNo) {
+          if (ev.kind === 'request') await ingestRequest(c, Object.assign(senderUrls(ev, sender), { otherTab: true, tab: tabNo }));
+          else addEvent(c, Object.assign(ev, { tab: tabNo }, sender.frameId ? { frame: { url: sender.url || ev.url } } : {}));
           return { counts: counts(c) };
         }
         // 不是录制中的标签页：回放抓包时收下请求
@@ -3009,7 +3164,7 @@ async function handleMessage(msg, sender) {
     }
     case 'secret': {
       // 录制中的密码框：明文只放在会话存储（内存里，不落盘、浏览器关掉就没了），用来把之后请求里的同一个值换成占位符
-      if (!c.state.recording || !sender.tab || sender.tab.id !== c.state.tabId) return { ok: false };
+      if (!sender.tab || !recordingTab(c, sender.tab.id)) return { ok: false };
       const id = String(msg.id || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 24);
       if (!id || typeof msg.value !== 'string') return { ok: false };
       const gen = secretGen;
@@ -3418,14 +3573,36 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
 });
 // 录制中的标签页（和它打开的标签页）新开的标签页：里面的请求也算这次录制的（点开详情、导出在新标签页里发的接口）
-chrome.tabs.onCreated.addListener(async (tab) => {
+// 回放中的标签页（和它打开的）新开的：记到那次回放下，里面的请求一起抓
+function adoptReplayKid(tab) {
+  if (tab.openerTabId == null) return;
+  for (const kids of replayKids.values()) {
+    if (kids.root !== tab.openerTabId && !kids.list.includes(tab.openerTabId)) continue;
+    kids.list.push(tab.id);
+    kids.at.set(tab.id, Date.now());
+    runningTabs.add(tab.id);
+    const cap = captures.get(kids.root);
+    if (cap) { cap.kids = kids.list; captures.set(tab.id, cap); }
+  }
+}
+async function onTabCreated(tab) {
+  adoptReplayKid(tab); // 要在新页面问 hello 之前登记上，所以放在 await 前面
   const c = await load();
   if (!c.state.recording || tab.openerTabId == null || runningTabs.has(tab.openerTabId)) return;
   const mine = [c.state.tabId, ...(c.state.childTabs || [])];
   if (!mine.includes(tab.openerTabId) || mine.includes(tab.id)) return;
   c.state.childTabs = [...(c.state.childTabs || []), tab.id].slice(-30);
+  // 按打开顺序编号（关掉了也不重排；继续录制接着往后排）：录下的步骤用它指明在第几个新标签页里
+  c.state.tabNos = Object.assign({}, c.state.tabNos, { [tab.id]: (c.state.tabSeq || 0) + Object.keys(c.state.tabNos || {}).length + 1 });
   persist(true);
-});
+  // 新页面要是抢在登记前就问过 hello（当成不在录制）：补一次状态，让它开始录
+  notifyTab(tab.id, c, false);
+}
+chrome.tabs.onCreated.addListener(onTabCreated);
+// 录制中打开的第几个新标签页（不是就是 0）
+const recTabNo = (c, tabId) => (c.state.recording && (c.state.childTabs || []).includes(tabId) && Number((c.state.tabNos || {})[tabId])) || 0;
+// 这个标签页在录制：录制标签页，或者它新开的（回放中的不算）
+const recordingTab = (c, tabId) => !!(c.state.recording && (c.state.tabId === tabId || (recTabNo(c, tabId) && !runningTabs.has(tabId))));
 
 // 浏览器重启后标签页编号会重新分配，记下的“扩展开过的标签页”可能对到用户自己的标签页上：清掉
 chrome.runtime.onStartup.addListener(() => { chrome.storage.local.remove('ourTabs').catch(() => {}); });
