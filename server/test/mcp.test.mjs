@@ -170,7 +170,7 @@ test('普通 Key 只看得到自己名下的：列表、详情、导出、统计
     const opt = (await call(c, a.key, 'get_filter_options')).data;
     assert.deepEqual(opt.stores, ['A店']);
     assert.deepEqual(opt.persons.map((p) => p.name), ['阿一']);
-    assert.equal(opt.platformRules.length, 12);
+    assert.equal(opt.platformRules.length, 13);
     assert.deepEqual((await call(c, ad.key, 'get_filter_options')).data.stores, ['A店', 'B店']);
   } finally {
     await c.stop();
@@ -274,7 +274,7 @@ test('管理员 Key：人员、Key、权限、保留期、平台都能管，和�
     const upd = (await call(c, ad.key, 'update_platform', { platform: '马帮', name: '马帮ERP', add_hosts: 'mabang.net, erp.mabangerp.com' })).data;
     assert.deepEqual(upd.platforms.at(-1).hosts, ['mabangerp.com', 'mabang.net']);
     assert.match((await call(c, ad.key, 'update_platform', { platform: 'mabangerp', remove_hosts: 'mabangerp.com, mabang.net' })).text, /不能去光/);
-    assert.equal((await call(c, ad.key, 'delete_platform', { platform: '马帮ERP' })).data.platforms.length, 12);
+    assert.equal((await call(c, ad.key, 'delete_platform', { platform: '马帮ERP' })).data.platforms.length, 13);
     assert.match((await call(c, ad.key, 'delete_platform', { platform: '马帮ERP' })).text, /没有平台/);
     const s = (await call(c, ad.key, 'get_settings')).data;
     assert.equal((await call(c, ad.key, 'set_platforms', { platforms: s.defaultPlatforms.slice(0, 2) })).data.platforms.length, 2);

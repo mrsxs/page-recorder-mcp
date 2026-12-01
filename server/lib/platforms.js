@@ -3,10 +3,11 @@
 'use strict';
 
 const DEFAULT_PLATFORMS = [
-  { id: 'shein', name: 'SHEIN', hosts: ['shein.com', 'sheincorp.cn', 'sheincorp.com'] },
+  { id: 'shein', name: 'SHEIN', hosts: ['shein.com', 'sheincorp.cn', 'sheincorp.com', 'geiwohuo.com'] }, // geiwohuo.com：卖家后台 sso.geiwohuo.com
   { id: 'temu', name: 'Temu', hosts: ['temu.com', 'kuajingmaihuo.com'] },
   { id: '1688', name: '1688', hosts: ['1688.com'] },
   { id: 'taobao', name: '淘宝/天猫', hosts: ['taobao.com', 'tmall.com'] },
+  { id: 'pinduoduo', name: '拼多多', hosts: ['pinduoduo.com', 'yangkeduo.com'] },
   { id: 'aliexpress', name: '速卖通', hosts: ['aliexpress.com', 'aliexpress.us'] },
   { id: 'amazon', name: '亚马逊', hosts: ['amazon.com', 'amazon.co.uk', 'amazon.de', 'amazon.co.jp', 'amazon.ca', 'amazon.fr', 'amazon.it', 'amazon.es'] },
   { id: 'tiktok', name: 'TikTok', hosts: ['tiktok.com', 'tiktokshop.com', 'tiktokglobalshop.com'] },
