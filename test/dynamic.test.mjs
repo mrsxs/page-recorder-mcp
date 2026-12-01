@@ -221,7 +221,9 @@ test('runtime: 直接请求按返回头的 charset 解（GBK 接口不乱码）�
     latin1Accent: [wrap(Buffer.from('Café')), 'application/json; charset=ISO-8859-1', 'Café'],
     gbkButUtf8: [wrap(Buffer.from('订单')), 'application/json; charset=GBK'],
     bom: [Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), wrap(Buffer.from('é'))]), 'text/plain; charset=GBK', 'é'],
-    otherParam: [wrap(Buffer.from('订单')), 'application/json; x-charset=GBK'],
+    // 不是 charset 参数、不是完整编码名的不算，照 UTF-8：「女」的 GBK (c5 ae) 解成 Ů
+    otherParam: [wrap([0xc5, 0xae]), 'application/json; x-charset=GBK', 'Ů'],
+    partialName: [wrap([0xc5, 0xae]), 'application/json; charset=gbk+custom', 'Ů'],
   };
   win.fetch = async (url) => {
     const [body, ct] = bodies[new URL(String(url)).searchParams.get('k')];

@@ -138,7 +138,7 @@
 
   // 头里写的 charset 对应的解码器；没写、写的是 UTF-8、浏览器不认识的编码名都是 null（照 UTF-8）
   function charsetDecoder(ct) {
-    const m = /(?:^|;)\s*charset\s*=\s*["']?([\w.:-]+)/i.exec(ct || '');
+    const m = /(?:^|;)\s*charset\s*=\s*["']?([\w.:-]+)["']?\s*(?:;|$)/i.exec(ct || '');
     try { const d = m && new TextDecoder(m[1]); return d && d.encoding !== 'utf-8' ? d : null; } catch (e) { return null; }
   }
   // 边收字节边解码。头里写了别的 charset 时先当 UTF-8 严格解（留着原始字节），解不开再换头里的编码从头解：

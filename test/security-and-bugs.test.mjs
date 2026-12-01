@@ -681,7 +681,7 @@ test('录制通道：fetch / XHR 的返回按 charset 解，GBK 接口不乱码�
     '/latin1-eof': () => new Response(chunked(['caf', [0xe9]]), { headers: { 'content-type': 'text/plain;charset=ISO-8859-1' } }),
     '/latin1': () => new Response(chunked(['{"title":"', [0xe8], [0xae, 0xa2, ...Buffer.from('单"}')]]), { headers: { 'content-type': 'application/json;charset=ISO-8859-1' } }),
     '/gbk-short': () => new Response(chunked(['{"title":"', [0xc5], [0xae], '"}']), { headers: { 'content-type': 'text/html;charset=GBK' } }),
-    '/gbk-utf8': () => new Response(chunked(['{"title":"', [0xe8, 0xae], [0xa2, ...Buffer.from('单"}')]]), { headers: { 'content-type': 'application/json;charset=GBK' } }),
+    '/gbk-utf8': () => new Response(chunked(['{"title":"', [0xe8, 0xae], [0xa2, ...Buffer.from('"}')]]), { headers: { 'content-type': 'application/json;charset=GBK' } }),
     '/post': () => new Response('{}', { headers: { 'content-type': 'application/json' } }),
   };
   const gbkJson = Buffer.concat([Buffer.from('{"title":"'), Buffer.from([0xb6, 0xa9, 0xb5, 0xa5]), Buffer.from('"}')]);
@@ -748,7 +748,7 @@ test('录制通道：fetch / XHR 的返回按 charset 解，GBK 接口不乱码�
   assert.deepEqual(Object.keys(byPath).sort(), ['/gbk', '/gbk-lead', '/gbk-short', '/gbk-utf8', '/latin1', '/latin1-eof', '/post', '/xhr-arraybuffer', '/xhr-blob']);
   assert.equal(byPath['/gbk'].responseBody.value.title, '订单');
   assert.equal(byPath['/gbk-short'].responseBody.value.title, '女');
-  assert.equal(byPath['/gbk-utf8'].responseBody.value.title, '订单', '头里写 GBK、内容是 UTF-8 中文的照 UTF-8');
+  assert.equal(byPath['/gbk-utf8'].responseBody.value.title, '订', '头里写 GBK、内容是 UTF-8 中文的照 UTF-8（唯一的中文拆在两块里）');
   assert.equal(byPath['/xhr-arraybuffer'].responseBody.value.title, '订单');
   assert.equal(byPath['/xhr-blob'].responseBody.value.title, '订单');
   assert.equal(byPath['/gbk-lead'].responseBody.value.title, '中文');
