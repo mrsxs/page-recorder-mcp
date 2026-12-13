@@ -36,6 +36,25 @@ test('exporter: bodyType 注入换行符无法破坏生成脚本语法或执行�
   new vm.Script(out.script);
 });
 
+test('exporter: 下载类接口的工具说明写的是直接调用的真实效果（只返回文件名和大小，文件要靠页面回放）', () => {
+  const events = [
+    { kind: 'step', id: 's1', ts: 1, type: 'navigate', url: 'https://app.test/' },
+    {
+      kind: 'request', id: 'r1', ts: 10, endTs: 20, via: 'fetch',
+      method: 'GET', url: 'https://app.test/api/report/export?month=2026-11', pageUrl: 'https://app.test/',
+      requestHeaders: {}, status: 200,
+      responseHeaders: { 'content-type': 'application/vnd.ms-excel', 'content-disposition': 'attachment; filename="report.xls"' },
+      responseBody: { type: 'text', value: 'x' },
+    },
+  ];
+  const out = PR_EXPORTER.build(events, {}, { startUrl: 'https://app.test/' });
+  const tool = out.tools.find((t) => /report\/export/.test(t.api));
+  assert.ok(tool, '应当生成导出接口的工具');
+  assert.match(tool.description, /返回的是文件：直接调用只返回文件名和大小/);
+  assert.match(tool.description, /要拿到文件请用页面回放/);
+  assert.doesNotMatch(tool.description, /直接调用会把文件存到浏览器的下载目录/);
+});
+
 test('exporter: form 请求体里的 # 不截断后续字段，且 constructor/toString 参数名不崩溃', () => {
   const events = [
     { kind: 'step', id: 's1', ts: 1, type: 'navigate', url: 'https://app.test/' },
