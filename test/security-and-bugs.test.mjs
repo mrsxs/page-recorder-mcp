@@ -81,6 +81,34 @@ test('exporter: 敏感信息脱敏覆盖 user:pass@、空值前置重复 query�
   assert.ok(scrubbed.requestBody.value.includes('normal'), scrubbed.requestBody.value);
 });
 
+test('exporter: 超过 50 万字符的请求体、返回体照样打码（默认可存 512KB，上限可调到 10MB）', () => {
+  const pad = 'x'.repeat(600000);
+  const text = JSON.stringify({ access_token: 'BIG_BODY_SECRET_1', note: pad });
+  const lines = `data: ${JSON.stringify({ token: 'BIG_SSE_SECRET_2', note: pad })}\n`;
+  const nested = JSON.stringify({ password: 'BIG_NESTED_SECRET_3', note: pad });
+  const req = (requestBody, responseBody) => ({
+    kind: 'request', id: 'big', ts: 1, method: 'POST', url: 'https://app.test/api/upload', pageUrl: 'https://app.test/',
+    requestHeaders: { 'content-type': 'application/json' }, requestBody, status: 200, responseHeaders: {}, responseBody,
+  });
+  const t0 = Date.now();
+  const a = PR_EXPORTER.scrubRequest(req({ type: 'text', value: text }, { type: 'text', value: lines }), [], true, true);
+  assert.ok(!a.requestBody.value.includes('BIG_BODY_SECRET_1'), '大 JSON 文本请求体里的令牌应打码');
+  assert.ok(a.requestBody.value.includes(pad), '其余内容不变');
+  assert.ok(!a.responseBody.value.includes('BIG_SSE_SECRET_2'), '大的一行一条 JSON 返回体里的令牌应打码');
+  // 请求体是 JSON、里面某个字段是很长的 JSON 字符串
+  const b = PR_EXPORTER.scrubRequest(req({ type: 'json', value: { payload: nested } }, { type: 'json', value: { data: nested } }), [], true, true);
+  assert.ok(!JSON.stringify(b.requestBody.value).includes('BIG_NESTED_SECRET_3'));
+  assert.ok(!JSON.stringify(b.responseBody.value).includes('BIG_NESTED_SECRET_3'));
+  // 导出时的打码（maskDeep 走同一个函数）
+  assert.ok(!JSON.stringify(PR_EXPORTER.maskDeep({ body: text }, true)).includes('BIG_BODY_SECRET_1'));
+  // 10MB 的请求体也要在合理时间内打完
+  const huge = JSON.stringify({ token: 'HUGE_SECRET_4', rows: Array.from({ length: 100000 }, (_, i) => ({ i, name: 'row-' + i, v: 'y'.repeat(80) })) });
+  assert.ok(huge.length > 10 * 1000 * 1000 - 2000000);
+  const c = PR_EXPORTER.scrubRequest(req({ type: 'text', value: huge }, null), [], true, true);
+  assert.ok(!c.requestBody.value.includes('HUGE_SECRET_4'));
+  assert.ok(Date.now() - t0 < 15000, `打码耗时 ${Date.now() - t0}ms`);
+});
+
 test('exporter: 畸形模板字符串不会触发 ReDoS（线性时间完成）', () => {
   const evil = '{{' + 'a'.repeat(50000);
   const t0 = Date.now();
