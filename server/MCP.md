@@ -157,12 +157,12 @@ mkdir -p ~/.claude/skills/page-recorder-center && curl -fsSL https://unpkg.com/p
 返回 `retention`（各类记录保留几天，0 = 不删）、`platforms`（现在的平台规则）、`defaultPlatforms`（默认的 13 个平台）。
 
 ### set_retention
-改保留天数：超过天数的记录每小时清理一次，按中心收到的时间算。只给要改的那几项，0 = 不删，最多 36500。
+改保留天数：超过天数的记录每小时清理一次，按中心收到的时间算；录制包里每人每条脚本最新的那版不删。只给要改的那几项，0 = 不删，最多 36500。
 
 | 参数 | 说明 |
 |---|---|
 | `run` | 运行结果保留几天 |
-| `script` | 录制包保留几天 |
+| `script` | 录制包保留几天（每条脚本最新的那版不删） |
 | `requests` | 请求记录保留几天 |
 
 ### add_platform
