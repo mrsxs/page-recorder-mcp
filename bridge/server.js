@@ -612,13 +612,14 @@ function bridgeHeaders(extra) {
   try { h['x-page-recorder-secret'] = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')).secret; } catch (e) { /* 旧版桥接没写这个文件 */ }
   return h;
 }
-function forwardToPrimary(method, params, timeoutMs, browser, waitMs) {
+async function forwardToPrimary(method, params, timeoutMs, browser, waitMs) {
+  const headers = await trustedHeaders({ 'content-type': 'application/json' });
   return new Promise((resolve, reject) => {
     let settled = false;
     const ok = (v) => { if (!settled) { settled = true; resolve(v); } };
     const fail = (e) => { if (!settled) { settled = true; reject(e); } };
     const body = JSON.stringify({ method, params, timeout: timeoutMs, browser: browser || undefined, wait: waitMs });
-    const req = http.request({ host: BRIDGE_HOST, port: PORT, path: '/api/ext', method: 'POST', headers: bridgeHeaders({ 'content-type': 'application/json' }) }, (res) => {
+    const req = http.request({ host: BRIDGE_HOST, port: PORT, path: '/api/ext', method: 'POST', headers }, (res) => {
       const chunks = [];
       res.on('data', (c) => { chunks.push(c); });
       res.on('end', () => {
@@ -642,13 +643,43 @@ function forwardToPrimary(method, params, timeoutMs, browser, waitMs) {
 // 扩展每次都要重连（最多 30 秒）。所以 stdio 实例在后台起一个独立的桥接，大家都转发给它；
 // 每个 stdio 实例向它登记「启动自己的程序」，这些程序都退出后它自己关闭。
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// 端口上有没有在应答的服务（不管是不是新版）：连不上返回 false
-function bridgeUp() {
+// 端口上是什么：'none' 连不上，'bridge' 是 Page Recorder 桥接（新版旧版都算），'other' 是别的程序。
+// 探测不带 token 和本机口令：端口被别的程序占着时，凭据不能发给它，也不能把它当成桥接往它那儿转发
+function probePort() {
   return new Promise((resolve) => {
-    const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/status', headers: bridgeHeaders() }, (res) => { res.resume(); resolve(true); });
-    req.on('error', () => resolve(false));
-    req.setTimeout(1500, () => req.destroy());
+    let done = false;
+    const end = (v) => { if (!done) { done = true; resolve(v); } };
+    const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/status' }, (res) => {
+      let d = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { d += c; if (d.length > 65536) { end('other'); req.destroy(); } });
+      res.on('end', () => end(bridgeStatus(res, d) ? 'bridge' : 'other'));
+      res.on('error', () => end('other'));
+    });
+    // 连不上才算没有；连上了但超时、被重置的，是端口上有个不应答的程序
+    req.on('error', (e) => end(e.code === 'ECONNREFUSED' || e.code === 'EADDRNOTAVAIL' ? 'none' : 'other'));
+    req.setTimeout(1500, () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
   });
+}
+// 不带凭据访问 /api/status 时桥接的回应：没设 token 的回状态（name 是 page-recorder-bridge）；
+// 设了 token 的新版回 403 也带 name；更早的版本回 403 和固定的 {"ok":false,"error":"forbidden"}，还带着两个固定的响应头
+function bridgeStatus(res, text) {
+  let j;
+  try { j = JSON.parse(text); } catch (e) { return false; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return false;
+  if (j.name === 'page-recorder-bridge') return true;
+  return res.statusCode === 403 && Object.keys(j).length === 2 && j.ok === false && j.error === 'forbidden'
+    && /^application\/json\b/i.test(String(res.headers['content-type'] || ''))
+    && res.headers['x-content-type-options'] === 'nosniff' && res.headers['cross-origin-resource-policy'] === 'same-origin';
+}
+const bridgeUp = async () => (await probePort()) === 'bridge';
+const portTakenMsg = () => `端口 ${PORT} 被别的程序占着（不是 Page Recorder 桥接），没有把 token 发给它。关掉那个程序，或者用 --port 换个端口（扩展设置里的桥接地址也要一起改）`;
+// 发给监听端口那个实例的请求：先确认它是桥接，再带上 token 和本机口令
+async function trustedHeaders(extra) {
+  const what = await probePort();
+  if (what === 'bridge') return bridgeHeaders(extra);
+  if (what === 'none') throw Object.assign(new Error('无法连接桥接服务：端口 ' + PORT + ' 上没有服务在监听'), { code: 'ECONNREFUSED' });
+  throw Object.assign(new Error(portTakenMsg()), { code: 'EPORTTAKEN' });
 }
 function spawnDaemon() {
   fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
@@ -670,7 +701,9 @@ let ensuring = null;
 function ensureBridge() {
   if (!ensuring) {
     ensuring = (async () => {
-      if (await bridgeUp()) return true;
+      const what = await probePort();
+      if (what === 'bridge') return true;
+      if (what === 'other') { log(portTakenMsg()); return false; }
       spawnDaemon();
       for (const end = Date.now() + 3000; Date.now() < end;) {
         await sleep(100);
@@ -742,11 +775,18 @@ function ownerPid(table) {
 let ownerOnce = null;
 function registerOwner() {
   if (!ownerOnce) ownerOnce = processTable().then(ownerPid, () => process.ppid).catch(() => process.ppid);
-  return ownerOnce.then((owner) => new Promise((resolve) => {
-    const req = http.request({ host: BRIDGE_HOST, port: PORT, path: '/api/owners', method: 'POST', headers: bridgeHeaders({ 'content-type': 'application/json' }) }, (res) => { res.resume(); resolve(); });
+  return ownerOnce.then(async (owner) => {
+    let headers;
+    try { headers = await trustedHeaders({ 'content-type': 'application/json' }); } catch (e) { return; }
+    return registerWith(owner, headers);
+  });
+}
+function registerWith(owner, headers) {
+  return new Promise((resolve) => {
+    const req = http.request({ host: BRIDGE_HOST, port: PORT, path: '/api/owners', method: 'POST', headers }, (res) => { res.resume(); resolve(); });
     req.on('error', () => resolve());
     req.end(JSON.stringify({ pids: [process.pid, owner] }));
-  }));
+  });
 }
 // 订阅后台桥接的事件：脚本库变化、扩展连上时通知 AI 客户端重新拉工具列表。
 // 断了就重连（桥接没了就重新起一个），重连上以后重新登记、通知一次
@@ -758,7 +798,10 @@ function watchBridge(reconnected) {
     retried = true;
     retry();
   };
-  const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/events', headers: bridgeHeaders() }, (res) => {
+  trustedHeaders().then((headers) => subscribeEvents(headers, reconnected, again), again);
+}
+function subscribeEvents(headers, reconnected, again) {
+  const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/events', headers }, (res) => {
     if (res.statusCode !== 200) { res.resume(); return; } // 旧版桥接没有事件：不订阅
     registerOwner();
     if (reconnected) toolsChanged();
@@ -1147,8 +1190,8 @@ const browserStatus = (c) => Object.assign(browserInfo(c), { version: c.version,
 // 这个进程可能只是转发的 stdio 实例：连着哪些浏览器要问监听端口的那个
 function connectedBrowsers() {
   if (isPrimary) return Promise.resolve([...instances.values()].map(browserStatus));
-  return new Promise((resolve) => {
-    const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/status', headers: bridgeHeaders() }, (res) => {
+  return trustedHeaders().then((headers) => new Promise((resolve) => {
+    const req = http.get({ host: BRIDGE_HOST, port: PORT, path: '/api/status', headers }, (res) => {
       let d = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { d += c; });
@@ -1156,7 +1199,7 @@ function connectedBrowsers() {
     });
     req.on('error', () => resolve([]));
     req.setTimeout(3000, () => req.destroy());
-  });
+  }), () => []);
 }
 let updateTimer = null;
 let updateDue = 0;
@@ -2338,7 +2381,8 @@ async function route(req, res) {
   try { u = new URL(req.url, 'http://x'); } catch (e) { return sendJson(res, 400, { ok: false, error: 'invalid url' }); }
   const p = u.pathname.replace(/\/+$/, '') || '/';
   if (!hostAllowed(req)) return sendJson(res, 403, { ok: false, error: 'forbidden host' });
-  if (!allowed(req, u)) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+  // 状态地址的 403 也带上服务名：本机 stdio 实例不带凭据探测时，靠它认出这是桥接，确认了才把 token 发过来
+  if (!allowed(req, u)) return sendJson(res, 403, { ok: false, error: 'forbidden', ...(p === '/' || p === '/api' || p === '/api/status' ? { name: 'page-recorder-bridge' } : {}) });
   const ctx = { via: 'http', canWrite: IS_LOOPBACK_HOST && (fromStdio(req) || !!TOKEN) };
   try {
     if (p === '/mcp') {
@@ -2513,8 +2557,15 @@ server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') {
     isPrimary = false;
     markReady();
-    log(`端口 ${PORT} 已被另一个桥接实例占用，本实例将转发给它`);
-    if (!STDIO) process.exit(1);
+    if (!STDIO) {
+      probePort().then((what) => {
+        log(what === 'other' ? portTakenMsg() : `端口 ${PORT} 已被另一个桥接实例占用`);
+        process.exit(1);
+      });
+      return;
+    }
+    // 不是桥接占着的话，转发前的检查会拦下来，不把 token 发过去
+    log(`端口 ${PORT} 已被占用，本实例将转发给在那里监听的桥接`);
     // 等不及的后台桥接后来起来了：照样订阅、登记，不然它没人登记会自己关掉
     if (!NO_DAEMON) watchBridge(false);
   } else log('服务错误：' + e.message);
