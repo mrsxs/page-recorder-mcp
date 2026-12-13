@@ -207,6 +207,22 @@ test('runtime: 回放打开页面时不比会过期的参数，要跳转时去�
   assert.equal(other.win.location.href, 'https://app.test/page?id=2', '旧令牌去掉再打开，让站点重新发');
 });
 
+test('runtime: 某步失败时，扩展和桥接回放的报错不带「执行 __PR__.replay 继续」，导出的控制台脚本才带', async () => {
+  const steps = [{ type: 'click', desc: '点击按钮 "提交"', target: { selectors: ['#submit'], tag: 'button', kind: '按钮', label: '提交', ctx: {} } }];
+  const run = async (expose) => {
+    const { win } = runtimeEnv('https://app.test/page');
+    const pr = await win.__pageRecorderRuntime({ steps, apis: [] }, {}, {}, { ...cfg, expose, waitRequests: false, stepDelay: 0, findTimeout: 50, highlight: false });
+    return (expose === false ? pr : win.__PR__).replay({ from: 0 });
+  };
+  const ext = await run(false);
+  assert.equal(ext.ok, false);
+  assert.match(ext.error, /^第 1 步失败：/);
+  assert.doesNotMatch(ext.error, /__PR__/);
+  const consoleScript = await run(true);
+  assert.equal(consoleScript.ok, false);
+  assert.match(consoleScript.error, /修正后可执行 __PR__\.replay\(\{ from: 0 \}\) 从该步继续/);
+});
+
 test('runtime: 直接请求按返回头的 charset 解（GBK 接口不乱码）；头里写 ISO-8859-1 的、写 GBK 但内容是 UTF-8 中文或带 BOM 的、没写或不认识的照 UTF-8；短 GBK 恰好是合法 UTF-8 的不误判', async () => {
   const { win } = runtimeEnv('https://trade.test/page');
   win.TextDecoder = TextDecoder;

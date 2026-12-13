@@ -180,6 +180,12 @@ function openStore(file, { now = Date.now } = {}) {
     body: db.prepare('SELECT gz FROM bodies WHERE n = ?'),
     detail: db.prepare(`SELECT ${DETAIL_COLS} ${FROM} WHERE r.n = ?`),
     expired: db.prepare('SELECT n FROM records WHERE type = ? AND received_at < ? LIMIT ?'),
+    // 录制包另算：每人每条脚本（按脚本 id）保存时间最新的那版不删，不然只存过一版的脚本过了保留期就整条没了，同事取脚本时拿不到。
+    // 「最新」和脚本同步的取法一样（t 最大，同一时间取 n 大的）；没有脚本 id 的录制包不参与同步，照常删
+    expiredScripts: db.prepare(`SELECT r.n FROM records r WHERE r.type = 'script' AND r.received_at < ?
+      AND (r.script_id = '' OR r.n != (SELECT l.n FROM records l WHERE l.type = 'script' AND l.person_id = r.person_id AND l.script_id = r.script_id
+        ORDER BY l.t DESC, l.n DESC LIMIT 1))
+      LIMIT ?`),
     freePages: db.prepare('PRAGMA freelist_count'),
   };
 
@@ -426,7 +432,7 @@ function openStore(file, { now = Date.now } = {}) {
     return out;
   }
 
-  // 按类型删超过保留期的（看收到时间，不看客户端时间：电脑时钟不准时不会误删刚收到的）。
+  // 按类型删超过保留期的（看收到时间，不看客户端时间：电脑时钟不准时不会误删刚收到的）。录制包留下每条脚本的最新版。
   // 一批一个事务，每批之后让出事件循环，接收、后台照常响应；一轮最多删 maxBatches 批或 maxMs 毫秒，剩下的下一轮（一小时后）接着删。
   // 删完把空出来的页分批还给磁盘（incremental_vacuum 每次最多 1000 页，中间也让出）。shouldStop：服务要停了就尽快收手
   async function cleanup({ batchSize = 500, maxBatches = 2000, maxMs = 60000, pause = pauseTurn, shouldStop = () => false } = {}) {
@@ -439,7 +445,7 @@ function openStore(file, { now = Date.now } = {}) {
       if (!keep[type]) continue;
       const cutoff = now() - keep[type] * DAY;
       while (!enough()) {
-        const ns = st.expired.all(type, cutoff, batchSize).map((r) => r.n);
+        const ns = (type === 'script' ? st.expiredScripts.all(cutoff, batchSize) : st.expired.all(type, cutoff, batchSize)).map((r) => r.n);
         if (!ns.length) break;
         const list = ns.map(() => '?').join(',');
         tx(() => {

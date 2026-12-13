@@ -371,10 +371,10 @@ function createMcp({ store, now, log, version, secure = false }) {
     {
       name: 'set_retention',
       admin: true,
-      description: '改保留天数：超过天数的记录每小时清理一次（按中心收到的时间算），0 = 不删。只给要改的那几项',
+      description: '改保留天数：超过天数的记录每小时清理一次（按中心收到的时间算），录制包里每人每条脚本最新的那版不删；0 = 不删。只给要改的那几项',
       inputSchema: schema({
         run: { type: 'integer', description: '运行结果保留几天' },
-        script: { type: 'integer', description: '录制包保留几天' },
+        script: { type: 'integer', description: '录制包保留几天（每条脚本最新的那版不删）' },
         requests: { type: 'integer', description: '请求记录保留几天' },
       }),
       run: (args, ctx) => {

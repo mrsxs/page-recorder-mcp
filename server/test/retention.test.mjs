@@ -80,3 +80,49 @@ test('清理分批进行、每批之后让出事件循环：清理没跑完的�
   assert.equal((await c.app.cleanup({ batchSize: 10, maxBatches: 2 })).run, 20);
   assert.equal((await c.app.cleanup({ batchSize: 10, maxBatches: 2 })).run, 10);
 });
+
+test('保留期不删脚本的最新版：每人每条脚本（按脚本 id）最新那版一直留着，旧版照常过期；没有脚本 id 的录制包照常删', async () => {
+  const c = await startCenter();
+  centers.push(c);
+  await login(c);
+  const zhang = await personWithKey(c, '张三');
+  const li = await personWithKey(c, '李四');
+  const pkg = (name) => ({ format: 'page-recorder-package', version: 1, name, item: { name, state: { startUrl: 'https://sellerhub.shein.com/' }, events: [] } });
+  const script = (id, sid, name, at) => rec({ id, type: 'script', source: 'recording', at, script: { id: sid, name }, data: pkg(name) });
+
+  c.clock.offset = -30 * DAY;
+  const t = Date.now() - 30 * DAY;
+  await ingest(c, zhang.key, [
+    script('a-1', 'a', '商品搜索 v1', t),
+    script('a-2', 'a', '商品搜索 v2', t + 1000), // a 的最新版，也是 30 天前收到的
+    script('only', 'only', '只存过一版', t),
+    script('no-id', '', '没有脚本 id', t),
+  ]);
+  // 同一个脚本 id，李四名下只有一版：按人分开算，也要留
+  await ingest(c, li.key, [script('li-a', 'a', '李四的 a', t)]);
+  c.clock.offset = -20 * DAY;
+  // b：新版先到、旧版后到（离线补发），最新版按保存时间算，不按收到时间
+  await ingest(c, zhang.key, [script('b-new', 'b', '订单导出 新', t + 5000)]);
+  c.clock.offset = -10 * DAY;
+  await ingest(c, zhang.key, [script('b-old', 'b', '订单导出 旧', t + 2000)]);
+  c.clock.offset = 0;
+
+  await admin(c, 'POST', '/admin/api/settings/retention', { run: 0, script: 7, requests: 0 });
+  assert.deepEqual(await c.app.cleanup(), { run: 0, script: 3, requests: 0 });
+  const left = (await admin(c, 'GET', '/admin/api/records')).json.items.map((x) => x.id).sort();
+  assert.deepEqual(left, ['a-2', 'b-new', 'li-a', 'only']);
+
+  // 同事、自己都还拿得到
+  const get = async (key, person, id) => (await send(c, '/api/v1/scripts/get', key, { person, id })).msg;
+  assert.equal((await get(zhang.key, zhang.id, 'a')).script.name, '商品搜索 v2');
+  assert.equal((await get(zhang.key, zhang.id, 'only')).script.name, '只存过一版');
+  assert.equal((await get(zhang.key, zhang.id, 'b')).script.name, '订单导出 新');
+  await send(c, '/api/v1/scripts/share', zhang.key, { id: 'only', on: true });
+  assert.equal((await get(li.key, zhang.id, 'only')).script.name, '只存过一版');
+
+  // 再清一次也不动最新版；新版到了以后，老的最新版才跟着过期
+  assert.deepEqual(await c.app.cleanup(), { run: 0, script: 0, requests: 0 });
+  await ingest(c, zhang.key, [script('a-3', 'a', '商品搜索 v3', Date.now())]);
+  assert.deepEqual(await c.app.cleanup(), { run: 0, script: 1, requests: 0 });
+  assert.equal((await get(zhang.key, zhang.id, 'a')).script.name, '商品搜索 v3');
+});

@@ -25,9 +25,26 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm test
 
+  # 上报中心（server/）是独立的包，要 Node 24 以上（用到 node:sqlite），部署在 Docker 里
+  server-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, server-test]
     runs-on: ubuntu-latest
     permissions:
       contents: read

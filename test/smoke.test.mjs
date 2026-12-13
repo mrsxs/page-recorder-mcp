@@ -180,14 +180,14 @@ function mcpUnderApp(port) {
   return { app, rpc, notes };
 }
 // 假扩展：连上、报个 hello；list 请求过 listDelay 毫秒回一个脚本（不传就不回）
-function fakeExt(port, listDelay) {
+function fakeExt(port, listDelay, path = '/ext') {
   const s = net.connect(port, '127.0.0.1');
   const send = (obj) => {
     const payload = Buffer.from(JSON.stringify(obj));
     const mask = crypto.randomBytes(4);
     s.write(Buffer.concat([Buffer.from([0x81, 0x80 | payload.length]), mask, Buffer.from(payload.map((b, i) => b ^ mask[i % 4]))]));
   };
-  s.write(`GET /ext HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: chrome-extension://abcdef\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+  s.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: chrome-extension://abcdef\r\nSec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
   let buf = null;
   s.on('data', (d) => {
     if (!buf) { // 握手响应
@@ -320,5 +320,117 @@ test('设置了 token：扩展连接不带 token 被拒，带上才放行', asyn
     assert.equal(await upgrade('/ext?token=abc'), 101);
   } finally {
     p.kill();
+  }
+});
+
+// 端口上放一个假服务，记下它收到的每个请求头；stdio 实例起来后调一次工具
+async function fakeOnPort(handler) {
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    seen.push({ path: req.url, headers: req.headers });
+    handler(req, res);
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  return { port: srv.address().port, seen, close: () => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }) };
+}
+function stdioCall(port, env, args = []) {
+  const p = spawn(process.execPath, [server, '--stdio', '--port', String(port), ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } });
+  let err = '';
+  p.stderr.on('data', (d) => { err += d; });
+  const done = new Promise((resolve, reject) => {
+    const t = setTimeout(() => { p.kill(); reject(new Error('tools/call 超过 20 秒：' + err)); }, 20000);
+    let buf = '';
+    p.stdout.on('data', (c) => {
+      buf += c;
+      for (let i; (i = buf.indexOf('\n')) >= 0; buf = buf.slice(i + 1)) {
+        const m = JSON.parse(buf.slice(0, i));
+        if (m.id === 2) { clearTimeout(t); p.kill(); resolve({ result: m.result, error: m.error, log: () => err }); }
+      }
+    });
+  });
+  p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+  p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_recordings', arguments: {} } }) + '\n');
+  return done;
+}
+const leaked = (seen, token, secret) => seen.filter((x) => JSON.stringify(x.headers).includes(token) || JSON.stringify(x.headers).includes(secret) || /token=/.test(x.path));
+
+test('端口被别的程序占着：stdio 实例探测时不带 token 和本机口令，不把它当成桥接，工具调用报清楚原因', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-state-'));
+  const fake = await fakeOnPort((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true,"data":[]}'); });
+  // 之前在这个端口跑过的桥接留下的口令文件
+  writeFileSync(join(dir, `bridge-${fake.port}.json`), JSON.stringify({ pid: 1, version: '1.0.0', secret: 'LOCAL-SECRET-XYZ' }));
+  try {
+    for (const args of [[], ['--no-daemon']]) {
+      const r = await stdioCall(fake.port, { PR_BRIDGE_DIR: dir, PR_BRIDGE_TOKEN: 'TOKEN-SHOULD-NOT-LEAK' }, args);
+      const msg = JSON.stringify(r.result || r.error);
+      assert.match(msg, /不是 Page Recorder 桥接/, msg);
+      assert.match(msg, new RegExp(`端口 ${fake.port}`));
+      assert.deepEqual(leaked(fake.seen, 'TOKEN-SHOULD-NOT-LEAK', 'LOCAL-SECRET-XYZ'), [], JSON.stringify(fake.seen));
+      assert.ok(fake.seen.length > 0, '应该探测过端口');
+      assert.ok(fake.seen.every((x) => x.path === '/api/status'), '只探测状态，不往它那儿转发工具调用：' + fake.seen.map((x) => x.path).join(','));
+    }
+  } finally {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('端口上是设了 token 的旧版桥接（不带凭据只回固定的 403）：认得出来，确认后才带 token 转发', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-state-'));
+  const TOKEN = 'TOKEN-OLD-BRIDGE';
+  // 照旧版桥接的 sendJson 回：两格缩进的 JSON 和两个固定的响应头
+  const json = (res, code, obj) => {
+    res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'x-content-type-options': 'nosniff', 'cross-origin-resource-policy': 'same-origin' });
+    res.end(JSON.stringify(obj, null, 2));
+  };
+  const fake = await fakeOnPort(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer ' + TOKEN) return json(res, 403, { ok: false, error: 'forbidden' });
+    let body = '';
+    for await (const c of req) body += c;
+    if (req.url === '/api/ext') return json(res, 200, { ok: true, data: [{ id: 'r1', name: '旧版桥接里的脚本', slug: 'old' }] });
+    if (req.url === '/api/events') { res.writeHead(404); return res.end(); }
+    return json(res, 200, { ok: true, name: 'page-recorder-bridge', version: '1.9.0', browsers: [] });
+  });
+  try {
+    const r = await stdioCall(fake.port, { PR_BRIDGE_DIR: dir, PR_BRIDGE_TOKEN: TOKEN }, ['--no-daemon']);
+    assert.match(JSON.stringify(r.result), /旧版桥接里的脚本/, JSON.stringify(r.result || r.error) + r.log());
+    const ext = fake.seen.filter((x) => x.path === '/api/ext');
+    assert.equal(ext.length, 1);
+    assert.equal(ext[0].headers.authorization, 'Bearer ' + TOKEN);
+    // 第一次碰端口时不带凭据
+    assert.equal(fake.seen[0].path, '/api/status');
+    assert.equal(fake.seen[0].headers.authorization, undefined);
+  } finally {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('设了 token 的新版桥接：不带凭据访问状态地址回 403 但带服务名；stdio 实例照常带 token 转发过去', async () => {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const dir = mkdtempSync(join(tmpdir(), 'pr-state-'));
+  writeFileSync(join(dir, 'trusted-extensions.json'), JSON.stringify({ ids: ['abcdef'] }));
+  const p = spawn(process.execPath, [server, '--port', String(port), '--token', 'NEW-TOKEN'], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, PR_BRIDGE_DIR: dir } });
+  let ext = null;
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('启动超时')), 10000);
+      p.stderr.on('data', (d) => { if (String(d).includes('已启动')) { clearTimeout(t); resolve(); } });
+    });
+    const res = await fetch(`http://127.0.0.1:${port}/api/status`);
+    assert.equal(res.status, 403);
+    const j = await res.json();
+    assert.deepEqual(j, { ok: false, error: 'forbidden', name: 'page-recorder-bridge' });
+    assert.equal(j.version, undefined);
+    // 别的地址的 403 不带
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/api/recordings`)).json(), { ok: false, error: 'forbidden' });
+    // 连上一个假扩展：脚本列表转发过去拿得到，说明认出来了也带了 token（不带会 403）
+    ext = fakeExt(port, 0, '/ext?token=NEW-TOKEN');
+    const r = await stdioCall(port, { PR_BRIDGE_DIR: dir, PR_BRIDGE_TOKEN: 'NEW-TOKEN' }, ['--no-daemon']);
+    assert.match(JSON.stringify(r.result), /慢脚本/, JSON.stringify(r.result || r.error));
+  } finally {
+    if (ext) ext.destroy();
+    p.kill();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
