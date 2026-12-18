@@ -280,6 +280,8 @@ function fixture(version = '9.0.0', extName = 'ext', browserRoots = [], pkgName 
   }
   mkdirSync(join(pkg, 'skills/page-recorder'), { recursive: true });
   writeFileSync(join(pkg, 'skills/page-recorder/SKILL.md'), 'new skill');
+  mkdirSync(join(pkg, 'skills/page-recorder-flow'), { recursive: true });
+  writeFileSync(join(pkg, 'skills/page-recorder-flow/SKILL.md'), 'flow skill');
   mkdirSync(join(ext, 'lib'), { recursive: true });
   writeFileSync(join(ext, 'lib', 'a.js'), 'old lib');
   writeFileSync(join(ext, 'manifest.json'), JSON.stringify({ name: 'Page Recorder', version: '1.0.0' }));
@@ -702,6 +704,22 @@ test('技能：只更新已安装的，第一次先备份，用户之后改过�
     writeFileSync(wb, 'my edits');
     await f.updater.updateSkills();
     assert.equal(readFileSync(wb, 'utf8'), 'my edits');
+  } finally { rmSync(f.base, { recursive: true, force: true }); }
+});
+
+test('写流程的技能：装了 page-recorder 技能的 AI 工具里一起装上、跟着更新；用户删了不再装回', async () => {
+  const f = fixture();
+  try {
+    const wb = join(f.home, '.workbuddy/skills/page-recorder/SKILL.md');
+    const flow = join(f.home, '.workbuddy/skills/page-recorder-flow/SKILL.md');
+    mkdirSync(dirname(wb), { recursive: true });
+    writeFileSync(wb, 'old skill');
+    await f.updater.updateSkills();
+    assert.equal(readFileSync(flow, 'utf8'), 'flow skill');
+    assert.equal(existsSync(join(f.home, '.claude/skills/page-recorder-flow/SKILL.md')), false, '没装 page-recorder 技能的地方不装');
+    rmSync(dirname(flow), { recursive: true });
+    await f.updater.updateSkills();
+    assert.equal(existsSync(flow), false);
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 

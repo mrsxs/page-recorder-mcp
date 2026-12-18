@@ -205,8 +205,10 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
   const allRoots = async () => browserRoots || [...browserDataRoots(home), ...await hubstudioRoots(home), ...ziniaoRoots(home)];
   const stateFile = path.join(stateDir, 'update.json');
   const lockDir = path.join(stateDir, 'update.lock');
-  const skillSource = path.join(root, 'skills', 'page-recorder', 'SKILL.md');
-  const skillTargets = ['.workbuddy', '.claude'].map((d) => path.join(home, d, 'skills', 'page-recorder', 'SKILL.md'));
+  // 跟着桥接更新的技能：page-recorder 是用户自己装的，只更新已装的；page-recorder-flow（写流程的规范）是它的配套，
+  // 装了 page-recorder 的 AI 工具里一起装上、之后一起更新，用户删了不再装回
+  const SKILLS = ['page-recorder', 'page-recorder-flow'];
+  const skillBases = ['.workbuddy', '.claude'].map((d) => path.join(home, d, 'skills'));
 
   function readState() {
     let j = {};
@@ -422,16 +424,26 @@ function createUpdater({ root, version, stateDir, home, log, browserRoots }) {
   }
   function updateSkills() {
     return withLock(async () => {
-      if (!fs.existsSync(skillSource)) return { retry: false };
-      const text = fs.readFileSync(skillSource);
-      const hash = sha(text);
       const state = readState();
       const skills = { ...state.skills };
-      for (const file of skillTargets) {
-        if (!fs.existsSync(file)) continue;
-        try {
-          skills[file] = updateSkill(file, text, hash, skills[file]);
-        } catch (e) { log(`更新技能失败（${file}）：${e.message}`); }
+      for (const name of SKILLS) {
+        const source = path.join(root, 'skills', name, 'SKILL.md');
+        if (!fs.existsSync(source)) continue;
+        const text = fs.readFileSync(source);
+        const hash = sha(text);
+        for (const base of skillBases) {
+          const file = path.join(base, name, 'SKILL.md');
+          try {
+            if (fs.existsSync(file)) skills[file] = updateSkill(file, text, hash, skills[file]);
+            else if (name !== 'page-recorder' && !skills[file] && fs.existsSync(path.join(base, 'page-recorder', 'SKILL.md'))) {
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              writeAtomic(file, text);
+              fs.chmodSync(file, 0o644);
+              skills[file] = { hash, version };
+              log(`技能已装上：${file}`);
+            }
+          } catch (e) { log(`更新技能失败（${file}）：${e.message}`); }
+        }
       }
       if (JSON.stringify(skills) !== JSON.stringify(state.skills)) saveState({ ...state, skills });
       return { retry: false };
