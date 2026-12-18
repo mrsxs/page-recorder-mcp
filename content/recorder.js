@@ -40,7 +40,8 @@
 
   const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ');
   const textOf = (el) => norm(el && (el.innerText || el.textContent));
-  const dynamicId = (s) => !s || s.length > 50 || /\d{4,}|[0-9a-f]{8,}|^:|^(ember|react|mui|headlessui|radix|el-id|rc_|rc-|ext-gen|yui|ui-id|j_id|__)/i.test(s);
+  // cdk-overlay-8、mat-menu-panel-3：Angular 组件库按打开顺序编的号，下次打开就变了（回放端 lib/runtime.js 的 COUNTER_ID 兼容老脚本）
+  const dynamicId = (s) => !s || s.length > 50 || /\d{4,}|[0-9a-f]{8,}|^:|^(ember|react|mui|headlessui|radix|el-id|rc_|rc-|ext-gen|yui|ui-id|j_id|__)/i.test(s) || /^(cdk|mat|mdc)-[\w-]*\d$/i.test(s);
   // 构建工具生成的哈希类名（CSS-in-JS、CSS Modules）每次发版都会变，不能当选择器
   const UI_PREFIX = /^(soui|so|ant|el|ivu|layui|mui|arco|t|n|van|semi|next|ui|chakra|v)-/i;
   function hashedClass(s, all) {

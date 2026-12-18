@@ -407,6 +407,38 @@ test('runtime: 步骤设了最多等多久（maxWait）：找元素按它等，�
   assert.ok(ms >= 350, `可选步骤设了 400ms 要等够再跳过，只等了 ${ms}ms`);
 });
 
+test('runtime: 点了以后页面自己跳到同一个页面、只是参数不同（图搜换了 imageId）：按页面跳的继续，不拉回录制时的地址', async () => {
+  const { win } = createRuntimeEnv({ href: 'https://app.test/search?imageId=START' });
+  const cfg = { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1 };
+  // 页面内跳转（同一个页面里地址变了）：第 1 步模拟“点搜索后页面跳到新 imageId”
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=START', apis: [], steps: [
+    { type: 'navigate', url: 'https://app.test/search?imageId=NEW', jump: true, desc: '（模拟点搜索后页面跳转）' },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+  ] }, {}, {}, cfg);
+  const t0 = Date.now();
+  let r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
+  assert.equal(r.ok, true, r.error);
+  assert.equal(win.location.href, 'https://app.test/search?imageId=NEW', '不拉回录制时的地址');
+  assert.ok(Date.now() - t0 < 2000, '不干等 5 秒');
+  assert.match(r.warnings.join('\n'), /第 2 步：页面自己跳到了 .*imageId=NEW.*只是参数不同/);
+
+  // 整页跳转后接着跑（断点不是我们自己打开页面留下的）：这个页面就是上一步引起的
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=START', apis: [], steps: [
+    { type: 'click', desc: '点击 搜索', target: { selectors: ['#go'], tag: 'button' } },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+  ] }, {}, {}, cfg);
+  r = JSON.parse(JSON.stringify(await win.__PR__.replay({ resume: { i: 1, log: [{ step: 1, ok: true }] } })));
+  assert.equal(r.ok, true, r.error);
+  assert.equal(win.location.href, 'https://app.test/search?imageId=NEW');
+
+  // 路径不一样的照旧打开录制的地址
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=NEW', apis: [], steps: [
+    { type: 'navigate', url: 'https://app.test/detail?id=1', desc: '打开页面' },
+  ] }, {}, {}, cfg);
+  r = JSON.parse(JSON.stringify(await win.__PR__.replay({ resume: { i: 0 } })));
+  assert.equal(win.location.href, 'https://app.test/detail?id=1');
+});
+
 test('exporter: 步骤上设的 maxWait 带进回放包、写进步骤说明；乱填的不认，超过 10 分钟按 10 分钟', () => {
   const click = (id, ts, extra) => Object.assign({ kind: 'step', id, ts, type: 'click', target: { selectors: ['#' + id], tag: 'button', text: '按钮' + id, desc: '按钮 "' + id + '"' } }, extra);
   const events = [
