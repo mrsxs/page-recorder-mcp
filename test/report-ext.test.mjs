@@ -264,6 +264,50 @@ test('上报（扩展）：AI 改脚本库里的说明（save_api_docs）、合�
   assert.deepEqual(store.get('rqScriptDue'), {}, '上报关着不排');
 });
 
+test('set_step_wait（扩展）：按 get_recording 的步骤号设到原始操作上；0 恢复默认；有一项不对就都不改；编辑区开着的改编辑区；总时长自动放宽', async () => {
+  const nav = { kind: 'step', id: 's1', ts: 1, type: 'navigate', url: 'https://gemini.google.com/app' };
+  const click = (id, ts) => ({ kind: 'step', id, ts, type: 'click', target: { selectors: ['#' + id], tag: 'button', desc: '按钮 "' + id + '"' } });
+  const lib = { ...item('w1', 'https://gemini.google.com/app'), name: '生图', events: [nav, click('s2', 2), click('s3', 3)], savedAt: 1 };
+  const { bg, store } = loadBackground({ reportCfg: { enabled: true, stores: {} }, 'lib:w1': lib, libIndex: [{ id: 'w1', name: '生图', savedAt: 1 }] });
+  const c = await bg.load();
+  const evOf = (id) => store.get('lib:w1').events.find((e) => e.id === id);
+  let r = plain(await bg.setStepWaits(c, '生图', [{ step: 3, seconds: 180 }]));
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.steps.map((x) => [x.step, x.seconds]), [[3, 180]]);
+  assert.match(r.steps[0].desc, /s3/);
+  assert.equal(evOf('s3').maxWait, 180000);
+  assert.ok(store.get('lib:w1').savedAt > 1, '改了是新的一版');
+  assert.ok(Object.hasOwn(store.get('rqScriptDue') || {}, 'w1'), '和改说明一样排进上报');
+
+  const b = bg.buildItem(store.get('lib:w1')).bundle;
+  assert.equal(b.recording.steps[2].maxWait, 180000);
+  assert.equal(bg.runTimeout(b, {}), 370000, '没给总时长：默认 3 分钟加上设的等待（每步再加 10 秒余量）');
+  assert.equal(bg.runTimeout(b, { timeout: 60000 }), 60000, '调用方给了就按给的');
+  assert.equal(bg.runTimeout(b, { timeout: 180000, timeoutAuto: true }), 370000);
+  assert.equal(bg.runTimeout(b, { timeout: 900000, timeoutAuto: true }), 900000);
+  assert.deepEqual(plain(await bg.bridgeHandle('runBudget', { recording: '生图' })), { ms: 370000 }, '桥接按这个时间等回放结果');
+
+  await assert.rejects(bg.setStepWaits(c, 'w1', [{ step: 2, seconds: 30 }, { step: 9, seconds: 30 }]), /没有第 9 步：这条脚本共 3 步/);
+  assert.equal(evOf('s2').maxWait, undefined, '有一项不对就都不改');
+  await assert.rejects(bg.setStepWaits(c, 'w1', [{ step: 2, seconds: 601 }]), /0 到 600/);
+  await assert.rejects(bg.setStepWaits(c, 'w1', [{ step: 1.5, seconds: 1 }]), /整数/);
+  await assert.rejects(bg.setStepWaits(c, 'w1', []), /至少给一项/);
+  await assert.rejects(bg.setStepWaits(c, '没有这条', [{ step: 1, seconds: 1 }]), /脚本库中没有/);
+
+  r = plain(await bg.setStepWaits(c, 'w1', [{ step: 3, seconds: 0 }]));
+  assert.equal(r.steps[0].seconds, null);
+  assert.equal(evOf('s3').maxWait, undefined, '0 是恢复默认');
+
+  // 这条正在编辑区打开着：改编辑区的，再同步进脚本库
+  Object.assign(c.state, { id: 'w1', recording: true, startUrl: lib.state.startUrl });
+  c.events = structuredClone(lib.events);
+  await assert.rejects(bg.setStepWaits(c, 'w1', [{ step: 2, seconds: 5 }]), /正在录制/);
+  c.state.recording = false;
+  await bg.setStepWaits(c, 'w1', [{ step: 2, seconds: 5 }]);
+  assert.equal(c.events.find((e) => e.id === 's2').maxWait, 5000);
+  assert.equal(evOf('s2').maxWait, 5000, '同步进了脚本库');
+});
+
 test('上报（扩展）：脚本 id 叫 constructor 这类名字也照常上报；还没连过桥接也有 instanceId', async () => {
   const { bg, store } = loadBackground({ reportCfg: { enabled: true, stores: {} } });
   await bg.load();

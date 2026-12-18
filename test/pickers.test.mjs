@@ -88,6 +88,7 @@ function makeDom() {
     }
     hasAttribute(a) { return this.getAttribute(a) != null; }
     setAttribute(a, v) { if (a === 'class') this.className = String(v); else this.attrs[a] = String(v); }
+    removeAttribute(a) { delete this.attrs[a]; }
     matches(sel) { return matchSel(this, sel); }
     closest(sel) { for (let n = this; n && n.nodeType === 1; n = n.parentNode) if (n.matches(sel)) return n; return null; }
     contains(o) { for (let n = o; n; n = n.parentNode) if (n === this) return true; return false; }
@@ -599,4 +600,81 @@ test('pickChoice：月份面板先渲染「2026」、格子晚 600 毫秒才出�
   await g.fns().pickChoice(b2, '2026/09', { desc: '月份' });
   assert.equal(b2.value, '2026 / 09');
   assert.ok(clickedAt - t0 < 1200, `点第一级之前多等了：${clickedAt - t0} 毫秒`);
+});
+
+test('回放：设了等待的步骤——按钮过一会儿才出现、出现后还灰着一阵，按设的时间等它，不提前点藏着的或灰的', async () => {
+  const dom = makeDom();
+  const r = loadRuntime(dom);
+  await r.ready;
+  const { win } = r;
+  const t0 = win.Date.now();
+  let clickedAt = null;
+  const btn = dom.h('button', {
+    className: 'image-button', rect: { left: 100, top: 100, width: 80, height: 30 },
+    get hidden() { return win.Date.now() < t0 + 20000; },
+    get disabled() { return win.Date.now() < t0 + 40000; },
+    on: { click() { clickedAt = win.Date.now(); } },
+    text: '图片',
+  });
+  dom.doc.body.append(btn);
+  const target = { selectors: ['button.image-button'], tag: 'button', desc: '按钮 "图片"', text: '图片' };
+  win.XMLHttpRequest = class {}; // 整段回放的入口要装网络钩子
+  win.fetch = async () => ({});
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/form', apis: [], steps: [{ type: 'click', desc: '点击 图片', target, maxWait: 60000 }] }, {}, {},
+    { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, highlight: false, stepDelay: 1, findTimeout: 10000 });
+  const res = plain(await win.__PR__.replay({ from: 0 }));
+  assert.equal(res.ok, true, res.error);
+  assert.ok(clickedAt != null, '点到了');
+  assert.ok(clickedAt >= t0 + 40000, `要等到显示出来、能点了再点，实际在第 ${(clickedAt - t0) / 1000} 秒点的`);
+  assert.ok(!(res.warnings || []).some((w) => /禁用/.test(w)), JSON.stringify(res.warnings));
+});
+
+test('selectorList：开头是 Angular 组件库流水号 id（#cdk-overlay-8）的选择器，后面补一个去掉它的；别的 id、太短的不补', async () => {
+  const f = await runtimeFor(makeDom());
+  const list = (...selectors) => plain(f.selectorList({ selectors, ctx: { box: {} } }));
+  const sel = '#cdk-overlay-8 > div > gem-menu > gem-menu-item:nth-of-type(3)';
+  assert.deepEqual(list(sel), [sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)']);
+  assert.deepEqual(list('#mat-menu-panel-3 div.item span'), ['#mat-menu-panel-3 div.item span', 'div.item span']);
+  assert.deepEqual(list('#cdk-overlay-8 > button'), ['#cdk-overlay-8 > button'], '只剩一级太宽泛，不补');
+  assert.deepEqual(list('#order-12 > td > a'), ['#order-12 > td > a'], '不是组件库的编号 id 不动');
+  assert.deepEqual(list('#cdk-overlay-container > div > span'), ['#cdk-overlay-container > div > span'], '不以数字结尾的是固定容器');
+  assert.deepEqual(list(sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)'), [sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)'], '已经有了不重复补');
+  assert.deepEqual(plain(f.selectorList({})), []);
+  assert.deepEqual(plain(f.selectorList({ selectors: [sel] })), [sel], '录制时不在弹层里的不补（去掉 id 后太宽泛）');
+});
+
+test('回放上传：页面读完文件马上清空文件框（下次还能选同一个），也算设进去了；页面根本没收到才报错', async () => {
+  const run = async (fire) => {
+    const dom = makeDom();
+    const r = loadRuntime(dom);
+    await r.ready;
+    const { win } = r;
+    let got = null;
+    const inp = dom.h('input', {
+      type: 'file', attrs: { type: 'file', name: 'img-search-upload' }, rect: { left: 100, top: 100, width: 80, height: 30 }, files: null,
+      on: { change() { got = (this.files || []).map((f) => f.name); this.files = []; } },
+    });
+    dom.doc.body.append(inp);
+    win.XMLHttpRequest = class {};
+    win.fetch = async () => ({});
+    const input = async (a) => {
+      if (a.type === 'files' && fire) {
+        const el = dom.doc.querySelector(`[data-pr-upload=${a.mark}]`);
+        el.files = a.files.map((f) => ({ name: f.split('/').pop() }));
+        el.dispatchEvent({ type: 'input' });
+        el.dispatchEvent({ type: 'change' });
+      }
+      return { ok: true };
+    };
+    const step = { type: 'upload', desc: '上传图片', target: { selectors: ['input[name=img-search-upload]'], tag: 'input', type: 'file' }, value: '{{图}}', param: '图', files: ['1.png'] };
+    await win.__pageRecorderRuntime({ startUrl: 'https://app.test/form', apis: [], steps: [step] }, { 图: '/Users/me/1.png' }, {},
+      { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, highlight: false, stepDelay: 1, realInput: true }, { input });
+    return { res: plain(await win.__PR__.replay({ from: 0 })), got };
+  };
+  let { res, got } = await run(true);
+  assert.equal(res.ok, true, res.error);
+  assert.deepEqual(plain(got), ['1.png'], '页面收到了文件');
+  ({ res } = await run(false));
+  assert.equal(res.ok, false);
+  assert.match(res.error, /文件没有设置进上传框/);
 });

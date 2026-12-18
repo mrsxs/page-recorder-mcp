@@ -776,6 +776,60 @@ async function saveDocsTo(c, ref, docs) {
   return res;
 }
 
+// 给脚本的几步设「找元素最多等多久」（AI 用 set_step_wait 设）：页面要等很久才出现的按钮（生成图片、导出完成）
+// 不再按默认 10 秒判失败。步骤号和 get_recording 一样从 1 开始；秒数 0 是恢复默认。先全部核对，有一项不对就都不改
+function applyStepWaits(events, settings, state, apiOverrides, aiDocs, waits) {
+  const max = PR_EXPORTER.MAX_STEP_WAIT / 1000;
+  const list = Array.isArray(waits) ? waits : [];
+  if (!list.length) throw new Error('waits 至少给一项，如 [{"step": 9, "seconds": 180}]');
+  const steps = PR_EXPORTER.build(events, settings || DEFAULT_SETTINGS, state, apiOverrides, aiDocs).analysis.steps;
+  const byId = new Map(events.filter((e) => e.kind === 'step').map((e) => [e.id, e]));
+  const want = list.map((w) => {
+    const step = Number(w && w.step);
+    const seconds = Number(w && w.seconds);
+    if (!Number.isInteger(step) || step < 1) throw new Error(`步骤号要是从 1 开始的整数，收到 ${JSON.stringify(w && w.step)}`);
+    if (step > steps.length) throw new Error(`没有第 ${step} 步：这条脚本共 ${steps.length} 步（步骤号见 get_recording）`);
+    if (!Number.isFinite(seconds) || seconds < 0 || seconds > max) throw new Error(`第 ${step} 步：秒数要在 0 到 ${max} 之间（0 是恢复默认的 10 秒）`);
+    const ev = byId.get(steps[step - 1].id);
+    if (!ev) throw new Error(`第 ${step} 步找不到原始记录，设不了`);
+    return { step, ev, ms: Math.round(seconds * 1000), desc: PR_EXPORTER.stepDesc(steps[step - 1]) };
+  });
+  for (const w of want) { if (w.ms) w.ev.maxWait = w.ms; else delete w.ev.maxWait; }
+  return want.map((w) => ({ step: w.step, desc: w.desc, seconds: w.ms ? w.ms / 1000 : null }));
+}
+async function setStepWaits(c, ref, waits) {
+  const found = await getLibItem(c, ref);
+  if (found.id === c.state.id) {
+    // 正在编辑区打开着：改编辑区的，再照常同步进脚本库（不然下次同步会把改动盖掉）
+    if (c.state.recording) throw new Error('这条脚本正在录制，停止录制后再设等待时间');
+    const steps = applyStepWaits(c.events, c.settings, c.state, c.apiOverrides, c.aiDocs, waits);
+    await persist(true);
+    await syncLibrary(c);
+    await reportScriptSoon(found.id).catch((e) => console.warn('[上报] 记不下这条脚本：', e));
+    return { ok: true, id: found.id, steps };
+  }
+  const res = await withLock('lib:' + found.id, async () => {
+    const item = await getLibItem(c, found.id); // 排队期间可能被共享来的更新换过：重新读
+    const steps = applyStepWaits(item.events || [], item.settings, item.state, item.apiOverrides, item.aiDocs, waits);
+    item.savedAt = Date.now();
+    c.libIndex = c.libIndex.map((x) => (x.id === item.id ? { ...x, savedAt: item.savedAt } : x));
+    await chrome.storage.local.set({ ['lib:' + item.id]: item, libIndex: c.libIndex });
+    bridgeNotify('libraryChanged');
+    return { ok: true, id: item.id, steps };
+  });
+  await reportScriptSoon(found.id).catch((e) => console.warn('[上报] 记不下这条脚本：', e));
+  return res;
+}
+// 回放总时长：调用方给了就按给的；没给（或说明可以放宽）时默认 3 分钟，再加上各步设的等待，最多 30 分钟
+const MAX_RUN_MS = 1800000;
+function runTimeout(b, opts) {
+  const given = Number(opts && opts.timeout) || 0;
+  if (given && !(opts && opts.timeoutAuto)) return given;
+  // 每个设了等待的步骤：设的时间（整步共用一个截止时间）+ 10 秒余量（等按钮能点至少 5 秒、点之前的定位）
+  const extra = ((b && b.recording && b.recording.steps) || []).reduce((n, s) => n + (PR_EXPORTER.stepWait(s) ? PR_EXPORTER.stepWait(s) + 10000 : 0), 0);
+  return Math.min(MAX_RUN_MS, Math.max(given || 180000, 180000 + extra));
+}
+
 // ======================= 在浏览器中执行 =======================
 async function waitTabComplete(tabId, timeout) {
   const end = Date.now() + (timeout || 30000);
@@ -1361,7 +1415,7 @@ async function saveVerified(item, verdicts, b) {
 }
 async function runApiMode(item, b, apis, opts) {
   const t0 = Date.now();
-  const deadline = t0 + (opts.timeout || 180000);
+  const deadline = opts.deadline || t0 + (opts.timeout || 180000);
   const out = { ok: true, mode: 'api', recording: b.name, params: PR_EXPORTER.maskDeep(Object.assign({}, b.params, opts.params || {}), true), responses: [], extracted: {}, log: [] };
   for (const [key, info] of Object.entries(b.paramInfo || {})) if (info.kind === 'secret') delete out.params[key];
   for (const a of apis) {
@@ -1401,6 +1455,8 @@ async function runApiMode(item, b, apis, opts) {
 async function runRecording(item, opts) {
   opts = opts || {};
   const b = buildItem(item).bundle;
+  // 整次运行一个截止时间：直接请求没成、改成页面回放时，两段加起来也不超过调用方等的时间
+  if (!opts.deadline) opts = Object.assign({}, opts, { deadline: Date.now() + runTimeout(b, opts) });
   const mode = opts.mode || 'auto';
   const given = Object.assign({}, opts.params || {});
   // 多选参数要数组；传来的是字符串（脚本库卡片、只能传字符串的客户端）就按 JSON 数组解析，不按逗号拆（选项文字里可能有逗号）
@@ -1415,6 +1471,13 @@ async function runRecording(item, opts) {
   if (opts.startUrl != null && opts.startUrl !== '' && !givenStart(opts.startUrl, b.recording.startUrl)) {
     throw new Error(`start_url 要是这条脚本的起始页面（令牌、签名、时间戳这类参数可以不同）：${PR_EXPORTER.maskUrl(PR_EXPORTER.stripDynamic(b.recording.startUrl).url, true)}`);
   }
+  // start_url 换了 Google 账号（/u/4/app）：页面回放时后面的「打开页面」也改到这个号；直接请求的地址、请求头都是录制那个号的，不能用
+  const fromAcct = PR_EXPORTER.googleAccount(b.recording.startUrl);
+  const toAcct = opts.startUrl ? PR_EXPORTER.googleAccount(opts.startUrl) : '';
+  const switchedAccount = !!(fromAcct && toAcct && fromAcct !== toAcct);
+  let startHost = '';
+  try { startHost = new URL(b.recording.startUrl).hostname; } catch (e) { /* ignore */ }
+  if (switchedAccount) opts = Object.assign({}, opts, { config: Object.assign({}, opts.config, { googleAccount: { from: fromAcct, to: toAcct, host: startHost } }) });
   const unknownNames = Object.keys(given).filter((k) => !Object.hasOwn(b.params, k));
   if (unknownNames.length) throw new Error(`这条录制没有这些输入参数：${unknownNames.join('、')}。可用的参数：${Object.keys(b.params).join('、') || '（无）'}`);
   const changed = changedParams(b, given);
@@ -1434,6 +1497,7 @@ async function runRecording(item, opts) {
   let route = null;
   if (mode !== 'ui') {
     const reasons = [];
+    if (switchedAccount) reasons.push(`换了 Google 账号（录制时 ${fromAcct} 号，这次 ${toAcct} 号），直接请求会发到录制时那个号上，只能回放页面操作`);
     if (!callable.length) reasons.push('没有关联输入参数、能直接重发的接口');
     const unlinked = changed.filter((k) => !used.has(k));
     if (unlinked.length) reasons.push(`参数 ${unlinked.join('、')} 没有关联到接口字段（改了直接请求也不会生效）`);
@@ -1491,7 +1555,7 @@ async function runUi(item, b, opts, calibrateNames, required) {
   const params = Object.assign({}, b.params, opts.params || {});
   const apiParams = mergeApiParams(b.apiParams, opts.apiParams);
   const config = Object.assign({}, b.config, { highlight: !!opts.active, verbose: false }, opts.config || {});
-  const deadline = Date.now() + (opts.timeout || 180000);
+  const deadline = opts.deadline || Date.now() + runTimeout(b, opts);
   // 同一个标签页同时只跑一个回放：指定了标签页时先占上（检查和占用之间不能有 await）
   if (opts.tabId) {
     if (runningTabs.has(opts.tabId) || callingTabs.has(opts.tabId)) throw new Error('这个标签页正在回放或调用接口，请等它结束再试');
@@ -1880,11 +1944,14 @@ function webUrl(url) {
 }
 function givenStart(url, page) {
   if (typeof url !== 'string' || !webUrl(url)) return null;
-  if (PR_EXPORTER.pageKey(url) !== PR_EXPORTER.pageKey(page)) return null;
+  // Google 的页面换个登录账号（/u/4/app、?authuser=4）也算同一页面：同一条脚本可以换号跑
+  const a = PR_EXPORTER.withoutAccount(url);
+  const b = PR_EXPORTER.withoutAccount(page || '');
+  if (PR_EXPORTER.pageKey(a) !== PR_EXPORTER.pageKey(b)) return null;
   // 同一页面的判断不管末尾的 /、hash 里第二个 ? 之后的部分；拿来放行调用方给的地址要严一些
   try {
-    const x = new URL(url);
-    const y = new URL(page);
+    const x = new URL(a);
+    const y = new URL(b);
     if (x.pathname !== y.pathname || x.hash.split('?')[0] !== y.hash.split('?')[0] || x.hash.split('?').length > 2) return null;
   } catch (e) { return null; }
   return { url, adjusted: 'given', removed: PR_EXPORTER.stripDynamic(page || '').removed };
@@ -2983,6 +3050,9 @@ async function bridgeHandle(method, p) {
       return result;
     }
     case 'saveDocs': return saveDocsTo(c, p.recording, p.docs || {});
+    case 'setStepWaits': return setStepWaits(c, p.recording, p.waits);
+    // 桥接问这条脚本跑一次最多要多久（没给 timeout_ms 时按各步设的等待放宽），按这个时间等回放结果
+    case 'runBudget': return { ms: runTimeout(buildItem(await getLibItem(c, p.recording)).bundle, { timeoutAuto: true }) };
     case 'exportPackage': return packageOf(await getLibItem(c, p.recording));
     case 'importPackage': return importPackage(c, p.pkg);
     case 'mergeRecordings': return mergeRecordings(c, p);

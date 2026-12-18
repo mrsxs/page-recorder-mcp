@@ -343,6 +343,15 @@ test('background: start_url 只认同一页面；只能去掉参数打开时先�
   assert.equal(bg.givenStart(undefined, page), null);
   assert.equal(bg.givenStart('https://u:p@app.test/page?id=1&ticket=NEWTICKET9', page), null, '带账号密码的地址不认');
   assert.equal(bg.givenStart('https://app.test/page/?id=1&ticket=NEWTICKET9', page), null, '路径要一字不差（末尾多一个 / 也不行）');
+  // Google 多账号：/u/<序号>/ 和 authuser 不算换了页面；别的网站照样要一字不差
+  const gem = 'https://gemini.google.com/app';
+  assert.equal(bg.givenStart('https://gemini.google.com/u/4/app', gem).url, 'https://gemini.google.com/u/4/app');
+  assert.equal(bg.givenStart('https://gemini.google.com/app?authuser=4', gem).url, 'https://gemini.google.com/app?authuser=4');
+  assert.ok(bg.givenStart('https://gemini.google.com/app', 'https://gemini.google.com/u/2/app'), '在别的号上录的也能换回默认账号');
+  assert.equal(bg.givenStart('https://gemini.google.com/u/4/app/abc', gem), null, '换号不能顺带换页面');
+  assert.equal(bg.givenStart('https://gemini.google.com/u/4x/app', gem), null);
+  assert.equal(bg.givenStart('https://app.test/u/4/page?id=1&ticket=NEWTICKET9', page), null, '不是 Google 的网站不去 /u/');
+  assert.equal(bg.givenStart('https://evilgoogle.com/u/4/app', 'https://evilgoogle.com/app'), null, '只认 google.com 和它的子域');
 
   let url = 'about:blank';
   let links = [];
