@@ -579,7 +579,10 @@ async function autoRunWait(recording, browser) {
     const ms = Number(r && r.ms);
     if (ms > 0) return Math.min(1800000, ms) + 30000;
   } catch (e) {
-    if (/未知方法 runBudget/.test(String(e && e.message))) return 210000;
+    const msg = String(e && e.message);
+    if (/未知方法 runBudget/.test(msg)) return 210000;
+    // 脚本不存在、几个浏览器里都有：回放也一样会失败，直接报，不用先等
+    if (/脚本库中没有|请用 browser 参数|缺少 recording/.test(msg)) throw e;
   }
   return 1800000 + 30000;
 }

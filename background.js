@@ -825,7 +825,8 @@ const MAX_RUN_MS = 1800000;
 function runTimeout(b, opts) {
   const given = Number(opts && opts.timeout) || 0;
   if (given && !(opts && opts.timeoutAuto)) return given;
-  const extra = ((b && b.recording && b.recording.steps) || []).reduce((n, s) => n + PR_EXPORTER.stepWait(s), 0);
+  // 每个设了等待的步骤：设的时间（整步共用一个截止时间）+ 10 秒余量（等按钮能点至少 5 秒、点之前的定位）
+  const extra = ((b && b.recording && b.recording.steps) || []).reduce((n, s) => n + (PR_EXPORTER.stepWait(s) ? PR_EXPORTER.stepWait(s) + 10000 : 0), 0);
   return Math.min(MAX_RUN_MS, Math.max(given || 180000, 180000 + extra));
 }
 

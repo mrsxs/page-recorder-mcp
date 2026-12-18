@@ -416,7 +416,7 @@ test('runtime: 点了以后页面自己跳到同一个页面、只是参数不�
   // 页面内跳转：第 1 步模拟“点搜索后页面跳到新 imageId”
   await load('https://app.test/search?imageId=START', [
     { type: 'navigate', url: 'https://app.test/search?imageId=NEW', jump: true, desc: '（模拟点搜索后页面跳转）' },
-    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', followed: true, desc: '打开页面' },
   ]);
   const t0 = Date.now();
   let r = await replay({ from: 0 });
@@ -428,15 +428,24 @@ test('runtime: 点了以后页面自己跳到同一个页面、只是参数不�
   // 整页跳转后接着跑：断点记着上一步开始时在 START，现在到了 NEW
   await load('https://app.test/search?imageId=START', [
     { type: 'click', desc: '点击 搜索', target: { selectors: ['#go'], tag: 'button' } },
-    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', followed: true, desc: '打开页面' },
   ]);
   r = await replay({ resume: { i: 1, href: 'https://app.test/search?imageId=START', log: [{ step: 1, ok: true }] } });
   assert.equal(r.ok, true, r.error);
   assert.equal(win.location.href, 'https://app.test/search?imageId=NEW');
 
+  // 录制时隔了很久才打开的（自己输入地址，没有 followed）：照录制的地址打开
+  await load('https://app.test/search?imageId=NEW', [
+    { type: 'click', desc: '点击 搜索', target: { selectors: ['#go'], tag: 'button' } },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+  ]);
+  r = await replay({ resume: { i: 1, href: 'https://app.test/search?imageId=START' } });
+  assert.equal(win.location.href, 'https://app.test/search?imageId=RECORDED');
+  win.location.href = 'https://app.test/search?imageId=NEW';
+
   // 同一页面上重试（断点就是在现在这个地址上留下的）：页面没自己跳过，照旧打开录制的地址
   await load('https://app.test/search?imageId=NEW', [
-    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', followed: true, desc: '打开页面' },
   ]);
   r = await replay({ resume: { i: 0, href: 'https://app.test/search?imageId=NEW' } });
   assert.equal(win.location.href, 'https://app.test/search?imageId=RECORDED');
@@ -445,7 +454,7 @@ test('runtime: 点了以后页面自己跳到同一个页面、只是参数不�
   win.location.href = 'https://app.test/detail?id=1';
   await load('https://app.test/detail?id=1', [
     { type: 'navigate', url: 'https://app.test/detail?id=1&tab=2', jump: true, desc: '（模拟点标签页）' },
-    { type: 'navigate', url: 'https://app.test/detail?id=7', desc: '打开页面' },
+    { type: 'navigate', url: 'https://app.test/detail?id=7', followed: true, desc: '打开页面' },
   ]);
   r = await replay({ from: 0 });
   assert.equal(win.location.href, 'https://app.test/detail?id=7');
@@ -506,6 +515,15 @@ test('exporter: 录制结束时还没完成的请求（长连接、只发不收�
   const waits = out.bundle.recording.steps[1].waitFor.map((i) => names[i]);
   assert.ok(waits.some((n) => /api\/search/.test(n)), JSON.stringify(waits));
   assert.ok(!waits.some((n) => /channel\/poll/.test(n)), '没完成的不等：' + JSON.stringify(waits));
+
+  // 状态没记下的（老录制、补记的请求）照旧等；上一步动手后 8 秒内录到的打开页面标 followed，隔很久的不标
+  const old = PR_EXPORTER.build([events[0], events[1], Object.assign({}, events[2], { status: undefined }),
+    { kind: 'step', id: 's3', ts: 2000, type: 'navigate', url: 'https://app.test/result?id=1' },
+    { kind: 'step', id: 's4', ts: 3000, type: 'click', target: { selectors: ['#x'], tag: 'button', text: 'x' } },
+    { kind: 'step', id: 's5', ts: 60000, type: 'navigate', url: 'https://app.test/other' }], {}, { startUrl: 'https://app.test/' });
+  assert.equal(old.bundle.recording.steps[1].waitFor.length, 1);
+  assert.equal(old.bundle.recording.steps[2].followed, true);
+  assert.equal(old.bundle.recording.steps[4].followed, undefined);
 });
 
 test('exporter: 步骤上设的 maxWait 带进回放包、写进步骤说明；乱填的不认，超过 10 分钟按 10 分钟', () => {
