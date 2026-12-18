@@ -285,6 +285,7 @@ test('set_step_wait（扩展）：按 get_recording 的步骤号设到原始操�
   assert.equal(bg.runTimeout(b, { timeout: 60000 }), 60000, '调用方给了就按给的');
   assert.equal(bg.runTimeout(b, { timeout: 180000, timeoutAuto: true }), 360000);
   assert.equal(bg.runTimeout(b, { timeout: 900000, timeoutAuto: true }), 900000);
+  assert.deepEqual(plain(await bg.bridgeHandle('runBudget', { recording: '生图' })), { ms: 360000 }, '桥接按这个时间等回放结果');
 
   await assert.rejects(bg.setStepWaits(c, 'w1', [{ step: 2, seconds: 30 }, { step: 9, seconds: 30 }]), /没有第 9 步：这条脚本共 3 步/);
   assert.equal(evOf('s2').maxWait, undefined, '有一项不对就都不改');

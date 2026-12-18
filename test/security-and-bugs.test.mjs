@@ -401,42 +401,95 @@ test('runtime: 步骤设了最多等多久（maxWait）：找元素按它等，�
   assert.equal(r.ok, false);
   assert.ok(ms >= 550, `设了 600ms 要等够，只等了 ${ms}ms`);
   assert.match(r.error, /找不到元素.*等了 1 秒/);
+  assert.ok(r.log[0].ms >= 550, '日志里记着这一步用了多久：' + JSON.stringify(r.log));
   ({ r, ms } = await run([{ type: 'click', optional: true, desc: '点击 图片', target, maxWait: 400 }, { type: 'navigate', url: 'https://app.test/page', desc: '打开页面' }]));
   assert.equal(r.ok, true, r.error);
   assert.equal(r.log[0].skipped, true);
   assert.ok(ms >= 350, `可选步骤设了 400ms 要等够再跳过，只等了 ${ms}ms`);
 });
 
-test('runtime: 点了以后页面自己跳到同一个页面、只是参数不同（图搜换了 imageId）：按页面跳的继续，不拉回录制时的地址', async () => {
+test('runtime: 点了以后页面自己跳到同一个页面、只是参数不同（图搜换了 imageId）：按页面跳的继续，不拉回录制时的地址；页面改的不是这个参数就照旧打开', async () => {
   const { win } = createRuntimeEnv({ href: 'https://app.test/search?imageId=START' });
   const cfg = { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1 };
-  // 页面内跳转（同一个页面里地址变了）：第 1 步模拟“点搜索后页面跳到新 imageId”
-  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=START', apis: [], steps: [
+  const load = (startUrl, steps) => win.__pageRecorderRuntime({ startUrl, apis: [], steps }, {}, {}, cfg);
+  const replay = async (o) => JSON.parse(JSON.stringify(await win.__PR__.replay(o)));
+  // 页面内跳转：第 1 步模拟“点搜索后页面跳到新 imageId”
+  await load('https://app.test/search?imageId=START', [
     { type: 'navigate', url: 'https://app.test/search?imageId=NEW', jump: true, desc: '（模拟点搜索后页面跳转）' },
     { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
-  ] }, {}, {}, cfg);
+  ]);
   const t0 = Date.now();
-  let r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
+  let r = await replay({ from: 0 });
   assert.equal(r.ok, true, r.error);
   assert.equal(win.location.href, 'https://app.test/search?imageId=NEW', '不拉回录制时的地址');
   assert.ok(Date.now() - t0 < 2000, '不干等 5 秒');
   assert.match(r.warnings.join('\n'), /第 2 步：页面自己跳到了 .*imageId=NEW.*只是参数不同/);
 
-  // 整页跳转后接着跑（断点不是我们自己打开页面留下的）：这个页面就是上一步引起的
-  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=START', apis: [], steps: [
+  // 整页跳转后接着跑：断点记着上一步开始时在 START，现在到了 NEW
+  await load('https://app.test/search?imageId=START', [
     { type: 'click', desc: '点击 搜索', target: { selectors: ['#go'], tag: 'button' } },
     { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
-  ] }, {}, {}, cfg);
-  r = JSON.parse(JSON.stringify(await win.__PR__.replay({ resume: { i: 1, log: [{ step: 1, ok: true }] } })));
+  ]);
+  r = await replay({ resume: { i: 1, href: 'https://app.test/search?imageId=START', log: [{ step: 1, ok: true }] } });
   assert.equal(r.ok, true, r.error);
   assert.equal(win.location.href, 'https://app.test/search?imageId=NEW');
 
-  // 路径不一样的照旧打开录制的地址
-  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/search?imageId=NEW', apis: [], steps: [
-    { type: 'navigate', url: 'https://app.test/detail?id=1', desc: '打开页面' },
+  // 同一页面上重试（断点就是在现在这个地址上留下的）：页面没自己跳过，照旧打开录制的地址
+  await load('https://app.test/search?imageId=NEW', [
+    { type: 'navigate', url: 'https://app.test/search?imageId=RECORDED', desc: '打开页面' },
+  ]);
+  r = await replay({ resume: { i: 0, href: 'https://app.test/search?imageId=NEW' } });
+  assert.equal(win.location.href, 'https://app.test/search?imageId=RECORDED');
+
+  // 上一步页面改的是别的参数（点了个标签页加了 tab=2），录的是 id=7：照旧打开 id=7
+  win.location.href = 'https://app.test/detail?id=1';
+  await load('https://app.test/detail?id=1', [
+    { type: 'navigate', url: 'https://app.test/detail?id=1&tab=2', jump: true, desc: '（模拟点标签页）' },
+    { type: 'navigate', url: 'https://app.test/detail?id=7', desc: '打开页面' },
+  ]);
+  r = await replay({ from: 0 });
+  assert.equal(win.location.href, 'https://app.test/detail?id=7');
+});
+
+test('runtime: 「页面地址变为」——地址变了、和录制时只差编号段（这次是新会话），不用等满 5 秒', async () => {
+  const { win } = createRuntimeEnv({ href: 'https://app.test/u/4/app?pageId=none' });
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/u/4/app?pageId=none', apis: [], steps: [
+    { type: 'navigate', url: 'https://app.test/u/4/app/c5eae33bf91cb277?pageId=none', jump: true, desc: '（模拟发送后进了新会话）' },
+    { type: 'url', url: 'https://app.test/u/4/app/c1b344d6de4aae3c?pageId=none', desc: '页面地址变为' },
+  ] }, {}, {}, { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1 });
+  const t0 = Date.now();
+  const r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
+  assert.equal(r.ok, true, r.error);
+  assert.ok(Date.now() - t0 < 2000, `用了 ${Date.now() - t0}ms`);
+  assert.ok(!(r.warnings || []).some((w) => /页面地址未变为/.test(w)), JSON.stringify(r.warnings));
+});
+
+test('换 Google 账号跑：googleAccount 认 /u/N 和 authuser（没写是 0 号）；回放时录制那个号的 Google 地址都改到这次的号', async () => {
+  assert.equal(PR_EXPORTER.googleAccount('https://gemini.google.com/app'), '0');
+  assert.equal(PR_EXPORTER.googleAccount('https://gemini.google.com/u/4/app?pageId=none'), '4');
+  assert.equal(PR_EXPORTER.googleAccount('https://mail.google.com/mail/?authuser=a@b.com'), 'a@b.com');
+  assert.equal(PR_EXPORTER.googleAccount('https://example.com/u/4/app'), '');
+
+  const { win } = createRuntimeEnv({ href: 'https://gemini.google.com/u/4/app' });
+  const cfg = { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1, googleAccount: { from: '0', to: '4' } };
+  await win.__pageRecorderRuntime({ startUrl: 'https://gemini.google.com/app', apis: [], steps: [
+    { type: 'navigate', url: 'https://gemini.google.com/app/abc123def', jump: true, desc: '打开会话' },
+    { type: 'navigate', url: 'https://example.com/u/0/x', jump: true, desc: '别的网站不动' },
   ] }, {}, {}, cfg);
-  r = JSON.parse(JSON.stringify(await win.__PR__.replay({ resume: { i: 0 } })));
-  assert.equal(win.location.href, 'https://app.test/detail?id=1');
+  const seen = [];
+  const desc = Object.getOwnPropertyDescriptor(win.location, 'href');
+  Object.defineProperty(win.location, 'href', { get: desc.get, set(v) { seen.push(String(v)); desc.set.call(this, v); }, configurable: true });
+  const r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(seen, ['https://gemini.google.com/u/4/app/abc123def', 'https://example.com/u/0/x']);
+
+  // 反过来：在 4 号录的，这次用默认账号
+  const env2 = createRuntimeEnv({ href: 'https://gemini.google.com/app' });
+  await env2.win.__pageRecorderRuntime({ startUrl: 'https://gemini.google.com/u/4/app', apis: [], steps: [
+    { type: 'navigate', url: 'https://gemini.google.com/u/4/app/abc123def?pageId=none', jump: true, desc: '打开会话' },
+  ] }, {}, {}, Object.assign({}, cfg, { googleAccount: { from: '4', to: '0' } }));
+  await env2.win.__PR__.replay({ from: 0 });
+  assert.equal(env2.win.location.href, 'https://gemini.google.com/app/abc123def?pageId=none');
 });
 
 test('exporter: 步骤上设的 maxWait 带进回放包、写进步骤说明；乱填的不认，超过 10 分钟按 10 分钟', () => {

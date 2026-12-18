@@ -569,9 +569,17 @@ async function listAll(params, timeoutMs, browser) {
   return [].concat(...ok.map(({ conn, list }) => list.map((r) => Object.assign({}, r, { browser: browserInfo(conn) }))));
 }
 // 按录制找实例的方法（mergeRecordings 按第一段的脚本找）；importPackage 不带录制，多个实例时必须指定 browser
-const RECORDING_METHODS = new Set(['get', 'script', 'run', 'call', 'saveDocs', 'setStepWaits', 'exportPackage', 'mergeRecordings']);
-// 回放没给 timeout_ms 时由扩展定总时长（默认 3 分钟，加上各步设的等待，最多 30 分钟）：桥接按最长的等，扩展到点自己会返回
-const AUTO_RUN_WAIT_MS = 1800000 + 30000;
+const RECORDING_METHODS = new Set(['get', 'script', 'run', 'call', 'saveDocs', 'setStepWaits', 'runBudget', 'exportPackage', 'mergeRecordings']);
+// 回放没给 timeout_ms 时由扩展定总时长（默认 3 分钟，加上各步设的等待，最多 30 分钟）：先问扩展这条脚本要多久，
+// 按它等，多等 30 秒。问不到（旧版扩展、脚本名不对）就照旧等 3 分半，扩展中途没了也不会让调用方挂半小时
+async function autoRunWait(recording, browser) {
+  try {
+    const r = await extCall('runBudget', { recording }, 15000, browser);
+    const ms = Number(r && r.ms);
+    if (ms > 0) return Math.min(1800000, ms) + 30000;
+  } catch (e) { /* 旧版扩展不认 runBudget */ }
+  return 210000;
+}
 async function pickConn(method, params, browser) {
   if (browser) return connByBrowser(browser, 35000);
   const all = [...instances.values()];
@@ -2205,7 +2213,8 @@ async function callTool(name, args, ctx) {
     case 'run_recording': {
       const given = Number(args.timeout_ms) > 0;
       const timeout = given ? Number(args.timeout_ms) : 180000;
-      return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout, timeoutAuto: !given }, given ? timeout + 30000 : AUTO_RUN_WAIT_MS, browser), args);
+      const wait = given ? timeout + 30000 : await autoRunWait(args.recording, browser);
+      return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout, timeoutAuto: !given }, wait, browser), args);
     }
     case 'call_api': return callResult(await extCall('call', { source: 'ai', recording: args.recording, api: args.api, args: args.args || {} }, 90000, browser), args);
     case 'read_result': {
@@ -2283,7 +2292,7 @@ async function callTool(name, args, ctx) {
         const params = withoutResultArgs(rest, info.own);
         let startUrl;
         if (info.startArg) { startUrl = params.start_url; delete params.start_url; }
-        return aiResult(await extCall('run', { source: 'ai', recording: info.recording, params, startUrl, timeout: 180000, timeoutAuto: true }, AUTO_RUN_WAIT_MS, target), args, info.own);
+        return aiResult(await extCall('run', { source: 'ai', recording: info.recording, params, startUrl, timeout: 180000, timeoutAuto: true }, await autoRunWait(info.recording, target), target), args, info.own);
       }
       return callResult(await extCall('call', { source: 'ai', recording: info.recording, api: info.api, args: withoutResultArgs(rest, info.own) }, 90000, target), args, info.own);
     }
@@ -2537,7 +2546,7 @@ async function route(req, res) {
             if (Object.hasOwn(b, key)) params[key] = b[key];
           }
           if (Object.hasOwn(b, 'start_url') && !Object.hasOwn(b, 'startUrl')) params.startUrl = b.start_url; // 和 MCP 工具一样的写法也认
-          return sendJson(res, 200, { ok: true, data: await extCall('run', params, given ? timeout + 30000 : AUTO_RUN_WAIT_MS, browser) });
+          return sendJson(res, 200, { ok: true, data: await extCall('run', params, given ? timeout + 30000 : await autoRunWait(recording, browser), browser) });
         }
         if (action === 'call') return sendJson(res, 200, { ok: true, data: await extCall('call', { source: 'http', recording, api: b.api, args: b.args || {}, params: b.params, apiParams: b.apiParams }, 90000, browser) });
         if (action === 'docs') {

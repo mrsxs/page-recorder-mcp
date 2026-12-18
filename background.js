@@ -1470,6 +1470,11 @@ async function runRecording(item, opts) {
   if (opts.startUrl != null && opts.startUrl !== '' && !givenStart(opts.startUrl, b.recording.startUrl)) {
     throw new Error(`start_url 要是这条脚本的起始页面（令牌、签名、时间戳这类参数可以不同）：${PR_EXPORTER.maskUrl(PR_EXPORTER.stripDynamic(b.recording.startUrl).url, true)}`);
   }
+  // start_url 换了 Google 账号（/u/4/app）：页面回放时后面的「打开页面」也改到这个号；直接请求的地址、请求头都是录制那个号的，不能用
+  const fromAcct = PR_EXPORTER.googleAccount(b.recording.startUrl);
+  const toAcct = opts.startUrl ? PR_EXPORTER.googleAccount(opts.startUrl) : '';
+  const switchedAccount = !!(fromAcct && toAcct && fromAcct !== toAcct);
+  if (switchedAccount) opts = Object.assign({}, opts, { config: Object.assign({}, opts.config, { googleAccount: { from: fromAcct, to: toAcct } }) });
   const unknownNames = Object.keys(given).filter((k) => !Object.hasOwn(b.params, k));
   if (unknownNames.length) throw new Error(`这条录制没有这些输入参数：${unknownNames.join('、')}。可用的参数：${Object.keys(b.params).join('、') || '（无）'}`);
   const changed = changedParams(b, given);
@@ -1489,6 +1494,7 @@ async function runRecording(item, opts) {
   let route = null;
   if (mode !== 'ui') {
     const reasons = [];
+    if (switchedAccount) reasons.push(`换了 Google 账号（录制时 ${fromAcct} 号，这次 ${toAcct} 号），直接请求会发到录制时那个号上，只能回放页面操作`);
     if (!callable.length) reasons.push('没有关联输入参数、能直接重发的接口');
     const unlinked = changed.filter((k) => !used.has(k));
     if (unlinked.length) reasons.push(`参数 ${unlinked.join('、')} 没有关联到接口字段（改了直接请求也不会生效）`);
@@ -3042,6 +3048,8 @@ async function bridgeHandle(method, p) {
     }
     case 'saveDocs': return saveDocsTo(c, p.recording, p.docs || {});
     case 'setStepWaits': return setStepWaits(c, p.recording, p.waits);
+    // 桥接问这条脚本跑一次最多要多久（没给 timeout_ms 时按各步设的等待放宽），按这个时间等回放结果
+    case 'runBudget': return { ms: runTimeout(buildItem(await getLibItem(c, p.recording)).bundle, { timeoutAuto: true }) };
     case 'exportPackage': return packageOf(await getLibItem(c, p.recording));
     case 'importPackage': return importPackage(c, p.pkg);
     case 'mergeRecordings': return mergeRecordings(c, p);

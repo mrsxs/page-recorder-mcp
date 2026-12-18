@@ -631,7 +631,7 @@ test('回放：设了等待的步骤——按钮过一会儿才出现、出现�
 
 test('selectorList：开头是 Angular 组件库流水号 id（#cdk-overlay-8）的选择器，后面补一个去掉它的；别的 id、太短的不补', async () => {
   const f = await runtimeFor(makeDom());
-  const list = (...selectors) => plain(f.selectorList({ selectors }));
+  const list = (...selectors) => plain(f.selectorList({ selectors, ctx: { box: {} } }));
   const sel = '#cdk-overlay-8 > div > gem-menu > gem-menu-item:nth-of-type(3)';
   assert.deepEqual(list(sel), [sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)']);
   assert.deepEqual(list('#mat-menu-panel-3 div.item span'), ['#mat-menu-panel-3 div.item span', 'div.item span']);
@@ -640,6 +640,7 @@ test('selectorList：开头是 Angular 组件库流水号 id（#cdk-overlay-8）
   assert.deepEqual(list('#cdk-overlay-container > div > span'), ['#cdk-overlay-container > div > span'], '不以数字结尾的是固定容器');
   assert.deepEqual(list(sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)'), [sel, 'div > gem-menu > gem-menu-item:nth-of-type(3)'], '已经有了不重复补');
   assert.deepEqual(plain(f.selectorList({})), []);
+  assert.deepEqual(plain(f.selectorList({ selectors: [sel] })), [sel], '录制时不在弹层里的不补（去掉 id 后太宽泛）');
 });
 
 test('回放上传：页面读完文件马上清空文件框（下次还能选同一个），也算设进去了；页面根本没收到才报错', async () => {
