@@ -303,6 +303,65 @@
     if (!r.width || !r.height) return undefined;
     return [Math.round((e.clientX - r.left) / r.width * 1000) / 1000, Math.round((e.clientY - r.top) / r.height * 1000) / 1000];
   }
+  // 点的是可点元素里的一小块（标签页上的关闭叉、按钮右边的下拉箭头、列表项里的删除图标）：记下的还是那个可点元素（名字、选择器都是它的），
+  // 另外记下点到的是它里面的哪一块（part）和点在它的什么位置（pos）。回放时点这一块，找不到再按位置点，
+  // 不点整个元素的正中间：正中间是标签页的标题，点下去成了切换标签页
+  function partOf(el, t, e) {
+    try {
+      if (!el || !t || t === el || t.nodeType !== 1 || !el.contains(t)) return undefined;
+      // SVG 里面的 path、use：算到整个图标上
+      let inner = t;
+      while (inner.ownerSVGElement && el.contains(inner.ownerSVGElement)) inner = inner.ownerSVGElement;
+      if (inner === el) return undefined;
+      // 只包着它一个、和它一样大的外壳（<span class="close"><svg/></span>）：类名、事件多半在外壳上，取最外面那层
+      const near = (a, b) => Math.abs(a.left - b.left) <= 2 && Math.abs(a.top - b.top) <= 2 && Math.abs(a.right - b.right) <= 2 && Math.abs(a.bottom - b.bottom) <= 2;
+      for (let p = inner.parentElement; p && p !== el && near(p.getBoundingClientRect(), inner.getBoundingClientRect()); p = p.parentElement) inner = p;
+      const r = el.getBoundingClientRect();
+      const q = inner.getBoundingClientRect();
+      if (!r.width || !r.height || !q.width || !q.height) return undefined;
+      // 整个元素的正中间就落在这一块里（按钮里的文字）：点正中间就是点它，不用另外记
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx >= q.left && cx <= q.right && cy >= q.top && cy <= q.bottom) return undefined;
+      // 这一块在可点元素里的选择器：只在它里面找，要唯一
+      const tag = inner.tagName.toLowerCase();
+      const selectors = [];
+      const push = (sel) => {
+        try {
+          const m = el.querySelectorAll(sel);
+          if (m.length === 1 && m[0] === inner && !selectors.includes(sel)) selectors.push(sel);
+        } catch (err) { /* 选择器不合法：不要 */ }
+      };
+      for (const a of STABLE_ATTRS) {
+        if (selectors.length >= 2) break;
+        const v = a === 'value' ? null : inner.getAttribute(a);
+        if (v == null || v === '' || v.length > 80) continue;
+        push(`${tag}[${a}=${cssAttr(v)}]`);
+      }
+      const cls = stableClasses(inner);
+      if (cls.length) push(tag + cls.map((c) => '.' + CSS.escape(c)).join(''));
+      // 从可点元素往下一层层数
+      const path = [];
+      for (let n = inner; n && n !== el; n = n.parentElement) {
+        let seg = n.tagName.toLowerCase();
+        const sibs = n.parentElement ? [...n.parentElement.children].filter((c) => c.tagName === n.tagName) : [];
+        if (sibs.length > 1) seg += `:nth-of-type(${sibs.indexOf(n) + 1})`;
+        path.unshift(seg);
+      }
+      push(':scope > ' + path.join(' > '));
+      if (!selectors.length) return undefined;
+      // 名字：有自己的说明（aria-label、title）、自己的文字就用，没有就用标签名和类名（i.el-icon-close）。
+      // 文字就是整个元素的文字的（点的是按钮上的字）不另起名字
+      const label = norm(inner.getAttribute('aria-label') || inner.getAttribute('title') || inner.getAttribute('alt')).slice(0, 20);
+      const text = textOf(inner);
+      const whole = !label && !!text && text === textOf(el);
+      const part = { selectors };
+      if (!whole) part.desc = (label || (text && text.length <= 20)) ? `"${label || text}"` : (cls.length ? `${tag}.${cls[0]}` : tag);
+      const x = Math.round((e.clientX - r.left) / r.width * 1000) / 1000;
+      const y = Math.round((e.clientY - r.top) / r.height * 1000) / 1000;
+      return { part, pos: x >= 0 && x <= 1 && y >= 0 && y <= 1 ? [x, y] : undefined };
+    } catch (err) { return undefined; }
+  }
 
   // ---------------- 录制 ----------------
   let lastStep = null; // { id, type, el, dialogs }
@@ -1201,7 +1260,8 @@
     if (el.tagName === 'INPUT' && /^(checkbox|radio|file)$/i.test(el.type)) return; // 由 change 记录
     if (el.tagName === 'LABEL' && el.control && /^(checkbox|radio|file)$/i.test(el.control.type)) return;
     if (el.tagName === 'SELECT' || el.tagName === 'OPTION') return;
-    const id = record({ type: 'click', target: describe(el), pos: posIn(el, e), hover: trailFor(el) }, el);
+    const sub = partOf(el, t, e);
+    const id = record({ type: 'click', target: describe(el), pos: posIn(el, e) || (sub && sub.pos), part: sub && sub.part, hover: trailFor(el) }, el);
     const pp = pressPick;
     pressPick = null;
     if (id && pp && pp.g === gesture && Date.now() - pp.g.ts < 3000 && (inOverlay(el) || nearField(el, pp.el))) {
@@ -1229,19 +1289,23 @@
 
   listen('dblclick', (e) => {
     if (!recording || !e.isTrusted || isOurUI(e)) return;
-    const el = interactive(deepTarget(e));
+    const t = deepTarget(e);
+    const el = interactive(t);
     if (!el || el.nodeType !== 1) return;
     // 双击前浏览器已经发了两次 click（各录了一步）：作为这一步的成员，回放时一起由双击完成
     const clicks = recentSteps.filter((s) => s.type === 'click' && s.el === el && Date.now() - s.ts < 1500).slice(-2);
-    record({ type: 'dblclick', target: describe(el), pos: posIn(el, e), members: clicks.map((c) => c.id) }, el);
+    const sub = partOf(el, t, e);
+    record({ type: 'dblclick', target: describe(el), pos: posIn(el, e) || (sub && sub.pos), part: sub && sub.part, members: clicks.map((c) => c.id) }, el);
   }, true);
 
   listen('contextmenu', (e) => {
     if (!recording || !e.isTrusted || isOurUI(e)) return;
     flushInput();
-    const el = interactive(deepTarget(e));
+    const t = deepTarget(e);
+    const el = interactive(t);
     if (!el || el.nodeType !== 1) return;
-    const id = record({ type: 'contextmenu', target: describe(el), pos: posIn(el, e) }, el);
+    const sub = partOf(el, t, e);
+    const id = record({ type: 'contextmenu', target: describe(el), pos: posIn(el, e) || (sub && sub.pos), part: sub && sub.part }, el);
     if (gesture) gesture.stepId = id;
   }, true);
 

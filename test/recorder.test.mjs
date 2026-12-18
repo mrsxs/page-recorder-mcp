@@ -429,3 +429,82 @@ test('录制：pass 只认名字最后一个词——审核、证件字段（pas
     }
   }
 });
+
+// 点击用的假元素：有位置、有父子关系；元素里面的查找只认「标签[属性=值]」「标签.类名」「:scope > 标签」「:scope > 标签:nth-of-type(n)」
+function tree(p) {
+  const node = (tag, rect, props = {}) => {
+    const [left, top, width, height] = rect;
+    const e = p.add(tag, { getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height }), ...props });
+    e.kids = [];
+    e.contains = (o) => o === e || e.kids.some((k) => k.contains(o));
+    const inside = () => e.kids.flatMap((k) => [k, ...k.inside()]);
+    e.inside = inside;
+    e.querySelectorAll = (sel) => {
+      const scope = String(sel).match(/^:scope > ([a-z]+)(?::nth-of-type\((\d+)\))?$/);
+      if (scope) {
+        const same = e.kids.filter((k) => k.tagName.toUpperCase() === scope[1].toUpperCase());
+        return scope[2] ? same.slice(scope[2] - 1, +scope[2]) : same;
+      }
+      const cls = String(sel).match(/^([a-z]+)((?:\.[\w-]+)+)$/);
+      if (cls) return inside().filter((k) => k.tagName === cls[1].toUpperCase() && cls[2].slice(1).split('.').every((c) => k.classList.includes(c)));
+      return inside().filter((k) => k.matches(sel));
+    };
+    e.put = (...kids) => { for (const k of kids) { k.parentElement = k.parentNode = e; e.kids.push(k); } e.children = e.kids; return e; };
+    return e;
+  };
+  return node;
+}
+
+test('录制：点可点元素里的一小块（标签页上的关闭叉），记的还是那个元素，另外记下点的是哪一块和点的位置；点在盖着正中间的那块上不另外记', async () => {
+  const p = page();
+  const node = tree(p);
+  // 标签页：左边是标题（盖着正中间），右边是关闭叉
+  const title = node('span', [108, 100, 80, 32], { innerText: '订单 1001', textContent: '订单 1001' });
+  const close = node('i', [196, 108, 16, 16], { classList: ['tab-close'], className: 'tab-close', attrs: { 'aria-label': '关闭' } });
+  const tab = node('div', [100, 100, 120, 32], { attrs: { role: 'tab' }, innerText: '订单 1001', textContent: '订单 1001' }).put(title, close);
+  await p.start();
+
+  p.fire('click', close, { clientX: 204, clientY: 116 });
+  p.fire('click', title, { clientX: 140, clientY: 116 });
+  p.fire('click', tab, { clientX: 102, clientY: 116 }); // 点在标签页自己身上（空白处、键盘回车触发的）
+  p.fire('dblclick', close, { clientX: 204, clientY: 116 });
+  p.fire('contextmenu', close, { clientX: 204, clientY: 116 });
+  const steps = p.steps();
+  assert.deepEqual(steps.map((s) => s.type), ['click', 'click', 'click', 'dblclick', 'contextmenu']);
+  for (const s of steps) assert.equal(s.target.role, 'tab', '记下的元素都是标签页');
+  const [onClose, onTitle, onTab, dbl, ctx] = steps;
+  assert.deepEqual(onClose.part, { selectors: ['i[aria-label="关闭"]', 'i.tab-close', ':scope > i'], desc: '"关闭"' });
+  assert.deepEqual(onClose.pos, [0.867, 0.5]);
+  assert.equal(onTitle.part, undefined, '标题盖着标签页的正中间，点正中间就是点它');
+  assert.equal(onTitle.pos, undefined);
+  assert.equal(onTab.part, undefined);
+  assert.deepEqual(dbl.part, onClose.part);
+  assert.deepEqual(dbl.pos, [0.867, 0.5]);
+  assert.deepEqual(ctx.part, onClose.part);
+});
+
+test('录制：点到图标里面的 path，记到最外面那层和它一样大的外壳上；没有说明、没有文字的用标签名和类名叫它；同名的兄弟按第几个区分', async () => {
+  const p = page();
+  const node = tree(p);
+  // 按钮：文字 + 右边的下拉箭头（span.arrow 包着 svg，svg 里是 path）
+  const path = node('path', [176, 110, 8, 8]);
+  const svg = node('svg', [172, 106, 16, 16], { tagName: 'svg' });
+  path.ownerSVGElement = svg;
+  svg.put(path);
+  const arrow = node('span', [171, 105, 18, 18], { classList: ['arrow'], className: 'arrow' }).put(svg);
+  const label = node('span', [108, 100, 60, 32], { innerText: '导出', textContent: '导出' });
+  const btn = node('button', [100, 100, 92, 32], { innerText: '导出', textContent: '导出', type: 'button' }).put(label, arrow);
+  await p.start();
+  p.fire('click', path, { clientX: 180, clientY: 114 });
+  const s = p.steps().find((x) => x.type === 'click');
+  assert.equal(s.target.tag, 'button');
+  assert.deepEqual(s.part, { selectors: ['span.arrow', ':scope > span:nth-of-type(2)'], desc: 'span.arrow' });
+  assert.deepEqual(s.pos, [0.87, 0.438]);
+
+  // 图片、画布这类本来就记位置的元素不受影响：点的就是它自己
+  const img = node('img', [300, 100, 200, 100]);
+  p.fire('click', img, { clientX: 350, clientY: 125 });
+  const onImg = p.steps().filter((x) => x.type === 'click')[1];
+  assert.deepEqual(onImg.pos, [0.25, 0.25]);
+  assert.equal(onImg.part, undefined);
+});
