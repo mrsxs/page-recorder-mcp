@@ -216,6 +216,7 @@ stdio 方式第一次启动时会在后台起一个桥接服务，之后各个 A
 | `read_result` | 从上一次运行 / 调用 / `get_recording` 的结果里按路径、字段、分页取一部分（不会再调接口） |
 | `get_script` | 获取导出的 JS 源码：长的按行分段给（`start_line` / `line_count`），`to_file: true` 写成文件 |
 | `save_api_docs` | 把 AI 对接口的分析写回：命名、函数名、用途、参数说明 |
+| `set_step_wait` | 给某几步设找元素最多等多久（默认 10 秒，最多 600 秒；0 恢复默认）。页面要等很久才出现的按钮（生成图片、导出完成）用它，可选步骤设了就等这么久再跳过。`run_recording` 不传 `timeout_ms` 时总时长自动加上这些等待 |
 | `merge_recordings` | 把几条脚本按给定顺序接成一条新脚本（原来的不动）：每段可以用 `from_step` / `to_step` 截取，去掉后面几段重复的打开首页、登录。第二段起每段开头直接打开它的起始页面 |
 | `export_package` / `import_package` | 导出 / 导入录制包：导出写成文件（`~/.page-recorder/exports/`）、返回路径（HTTP 方式照旧直接返回内容），导入可以传 `file`（HTTP 方式导入要求服务设了 `--token`） |
 | `<脚本>__run` | 每个脚本一个，用于整段回放 |

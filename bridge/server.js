@@ -569,7 +569,9 @@ async function listAll(params, timeoutMs, browser) {
   return [].concat(...ok.map(({ conn, list }) => list.map((r) => Object.assign({}, r, { browser: browserInfo(conn) }))));
 }
 // 按录制找实例的方法（mergeRecordings 按第一段的脚本找）；importPackage 不带录制，多个实例时必须指定 browser
-const RECORDING_METHODS = new Set(['get', 'script', 'run', 'call', 'saveDocs', 'exportPackage', 'mergeRecordings']);
+const RECORDING_METHODS = new Set(['get', 'script', 'run', 'call', 'saveDocs', 'setStepWaits', 'exportPackage', 'mergeRecordings']);
+// 回放没给 timeout_ms 时由扩展定总时长（默认 3 分钟，加上各步设的等待，最多 30 分钟）：桥接按最长的等，扩展到点自己会返回
+const AUTO_RUN_WAIT_MS = 1800000 + 30000;
 async function pickConn(method, params, browser) {
   if (browser) return connByBrowser(browser, 35000);
   const all = [...instances.values()];
@@ -1258,7 +1260,7 @@ const BROWSER_PARAM = { type: 'string', description: '可选。多个浏览器�
 const RESULT_CHARS = Math.max(2000, Number(process.env.PR_RESULT_CHARS) || 24000);
 const RESULT_KEEP = 30;
 // 运行、调用接口的工具都可以带的参数：只要结果的一部分
-const START_URL_PARAM = { type: 'string', description: '一般不用传。起始页面的地址带会过期的令牌、签名，站点又必须带有效的才能打开时（结果的 warnings 会提示），传用户这次拿到的新地址。必须是同一个页面（只有令牌、时间戳这类参数可以不同）。回放页面操作时一定用它打开；直接请求接口时只在要打开页面时用（已经开着同源页面就直接在那里发）' };
+const START_URL_PARAM = { type: 'string', description: '一般不用传。起始页面的地址带会过期的令牌、签名，站点又必须带有效的才能打开时（结果的 warnings 会提示），传用户这次拿到的新地址。必须是同一个页面（只有令牌、时间戳这类参数可以不同）。Google 的网站换登录账号也用它：传 /u/<序号>/ 的地址（如 https://gemini.google.com/u/4/app）就在那个号上跑。回放页面操作时一定用它打开；直接请求接口时只在要打开页面时用（已经开着同源页面就直接在那里发）' };
 const RESULT_PROPS = {
   result_path: { type: 'string', description: '可选。只要结果里的这一部分，如 responses[0].data.list（接口返回的结构见 get_recording）。套在 JSON 字符串里的数据已经展开，路径直接往里写' },
   result_fields: { type: 'array', items: { type: 'string' }, description: '可选。result_path 指到数组时每一项只留这些字段（相对路径，如 id、price.amount）；指到对象时只留它的这些字段' },
@@ -1315,7 +1317,7 @@ const STATIC_TOOLS = [
         fresh: { type: 'boolean', description: '复用标签页时先刷新回起始页面，从干净的页面状态开始（默认不刷新，更快）' },
         start_url: START_URL_PARAM,
         visible: { type: 'boolean', description: '在前台标签页中执行，便于观察（默认后台）' },
-        timeout_ms: { type: 'number', description: '超时时间，默认 180000' },
+        timeout_ms: { type: 'number', description: '超时时间（毫秒）。不传时默认 180000，脚本里有用 set_step_wait 设了等待的步骤会自动加上这些等待' },
         browser: BROWSER_PARAM,
         ...RESULT_PROPS,
       },
@@ -1383,6 +1385,30 @@ const STATIC_TOOLS = [
         browser: BROWSER_PARAM,
       },
       required: ['recording', 'docs'],
+    },
+  },
+  {
+    name: 'set_step_wait',
+    description: '给脚本的某几步设找元素最多等多久（默认 10 秒）。页面要等很久才出现的元素（生成图片、导出完成后的按钮）回放时会超时报「找不到元素」，给那一步设长一点。可选步骤设了就等这么久，还没有再跳过。步骤号用 get_recording 的 index。设完 run_recording 不传 timeout_ms 时会自动加上这些等待。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        recording: { type: 'string', description: '脚本 id 或名称' },
+        waits: {
+          type: 'array',
+          description: '要设的步骤，如 [{"step": 9, "seconds": 180}]',
+          items: {
+            type: 'object',
+            properties: {
+              step: { type: 'number', description: '步骤号，从 1 开始' },
+              seconds: { type: 'number', description: '最多等几秒，0 到 600；0 是恢复默认' },
+            },
+            required: ['step', 'seconds'],
+          },
+        },
+        browser: BROWSER_PARAM,
+      },
+      required: ['recording', 'waits'],
     },
   },
   {
@@ -2177,14 +2203,26 @@ async function callTool(name, args, ctx) {
       return text(scriptPart(String(r.script || ''), args));
     }
     case 'run_recording': {
-      const timeout = Number(args.timeout_ms) || 180000;
-      return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout }, timeout + 30000, browser), args);
+      const given = Number(args.timeout_ms) > 0;
+      const timeout = given ? Number(args.timeout_ms) : 180000;
+      return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout, timeoutAuto: !given }, given ? timeout + 30000 : AUTO_RUN_WAIT_MS, browser), args);
     }
     case 'call_api': return callResult(await extCall('call', { source: 'ai', recording: args.recording, api: args.api, args: args.args || {} }, 90000, browser), args);
     case 'read_result': {
       const entry = savedResult(args.result_id);
       if (!entry) throw new Error(`result_id ${args.result_id || '（没给）'} 已经不在了：只留最近 ${RESULT_KEEP} 次、30 分钟内的结果，MCP 进程重启后清空（有的 AI 工具每条消息都重启一次，上一条消息的结果读不到）。请重新调用并直接带 result_path / result_fields 取要的部分；get_recording 也一样，如 result_path="apis[3]"`);
       return text(aiText(entry.raw, { result_path: args.path == null ? '' : args.path, result_fields: args.fields, result_offset: args.offset, result_limit: args.limit, result_max_chars: args.max_chars, raw: !!args.raw }, { id: String(args.result_id), entry }));
+    }
+    case 'set_step_wait': {
+      let waits = args.waits;
+      if (typeof waits === 'string') waits = JSON.parse(waits); // 有的 AI 把数组写成 JSON 字符串
+      if (!Array.isArray(waits) || !waits.length) throw new Error('waits 至少给一项，如 [{"step": 9, "seconds": 180}]');
+      try {
+        return text(await extCall('setStepWaits', { recording: args.recording, waits }, 60000, browser));
+      } catch (e) {
+        if (/未知方法 setStepWaits/.test(String(e && e.message))) throw new Error('浏览器里的 Page Recorder 扩展版本太旧，不支持设置等待时间：请更新扩展（或在扩展管理页重新加载）后再试');
+        throw e;
+      }
     }
     case 'save_api_docs': {
       let docs = args.docs;
@@ -2245,7 +2283,7 @@ async function callTool(name, args, ctx) {
         const params = withoutResultArgs(rest, info.own);
         let startUrl;
         if (info.startArg) { startUrl = params.start_url; delete params.start_url; }
-        return aiResult(await extCall('run', { source: 'ai', recording: info.recording, params, startUrl, timeout: 180000 }, 210000, target), args, info.own);
+        return aiResult(await extCall('run', { source: 'ai', recording: info.recording, params, startUrl, timeout: 180000, timeoutAuto: true }, AUTO_RUN_WAIT_MS, target), args, info.own);
       }
       return callResult(await extCall('call', { source: 'ai', recording: info.recording, api: info.api, args: withoutResultArgs(rest, info.own) }, 90000, target), args, info.own);
     }
@@ -2492,13 +2530,14 @@ async function route(req, res) {
         const b = await readBody(req);
         const browser = browserOf(u, b);
         if (action === 'run') {
-          const timeout = Math.max(1000, Math.min(900000, Number(b.timeout) || 180000));
-          const params = { source: 'http', recording, timeout };
+          const given = Number(b.timeout) > 0;
+          const timeout = Math.max(1000, Math.min(900000, given ? Number(b.timeout) : 180000));
+          const params = { source: 'http', recording, timeout, timeoutAuto: !given };
           for (const key of ['params', 'apiParams', 'mode', 'newTab', 'fresh', 'keepTab', 'active', 'capture', 'realInput', 'startUrl']) {
             if (Object.hasOwn(b, key)) params[key] = b[key];
           }
           if (Object.hasOwn(b, 'start_url') && !Object.hasOwn(b, 'startUrl')) params.startUrl = b.start_url; // 和 MCP 工具一样的写法也认
-          return sendJson(res, 200, { ok: true, data: await extCall('run', params, timeout + 30000, browser) });
+          return sendJson(res, 200, { ok: true, data: await extCall('run', params, given ? timeout + 30000 : AUTO_RUN_WAIT_MS, browser) });
         }
         if (action === 'call') return sendJson(res, 200, { ok: true, data: await extCall('call', { source: 'http', recording, api: b.api, args: b.args || {}, params: b.params, apiParams: b.apiParams }, 90000, browser) });
         if (action === 'docs') {

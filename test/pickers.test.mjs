@@ -600,3 +600,30 @@ test('pickChoice：月份面板先渲染「2026」、格子晚 600 毫秒才出�
   assert.equal(b2.value, '2026 / 09');
   assert.ok(clickedAt - t0 < 1200, `点第一级之前多等了：${clickedAt - t0} 毫秒`);
 });
+
+test('回放：设了等待的步骤——按钮过一会儿才出现、出现后还灰着一阵，按设的时间等它，不提前点藏着的或灰的', async () => {
+  const dom = makeDom();
+  const r = loadRuntime(dom);
+  await r.ready;
+  const { win } = r;
+  const t0 = win.Date.now();
+  let clickedAt = null;
+  const btn = dom.h('button', {
+    className: 'image-button', rect: { left: 100, top: 100, width: 80, height: 30 },
+    get hidden() { return win.Date.now() < t0 + 20000; },
+    get disabled() { return win.Date.now() < t0 + 40000; },
+    on: { click() { clickedAt = win.Date.now(); } },
+    text: '图片',
+  });
+  dom.doc.body.append(btn);
+  const target = { selectors: ['button.image-button'], tag: 'button', desc: '按钮 "图片"', text: '图片' };
+  win.XMLHttpRequest = class {}; // 整段回放的入口要装网络钩子
+  win.fetch = async () => ({});
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/form', apis: [], steps: [{ type: 'click', desc: '点击 图片', target, maxWait: 60000 }] }, {}, {},
+    { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, highlight: false, stepDelay: 1, findTimeout: 10000 });
+  const res = plain(await win.__PR__.replay({ from: 0 }));
+  assert.equal(res.ok, true, res.error);
+  assert.ok(clickedAt != null, '点到了');
+  assert.ok(clickedAt >= t0 + 40000, `要等到显示出来、能点了再点，实际在第 ${(clickedAt - t0) / 1000} 秒点的`);
+  assert.ok(!(res.warnings || []).some((w) => /禁用/.test(w)), JSON.stringify(res.warnings));
+});

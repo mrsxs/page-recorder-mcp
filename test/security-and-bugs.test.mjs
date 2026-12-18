@@ -384,6 +384,49 @@ test('runtime: 可选步骤——元素不在就跳过、不算警告；已经�
   assert.match(r.warnings[0], /第 2 步是可选步骤，已经动手但没做成/);
 });
 
+test('runtime: 步骤设了最多等多久（maxWait）：找元素按它等，不按默认 findTimeout；可选步骤也等这么久再跳过', async () => {
+  const { win } = createRuntimeEnv();
+  const target = { selectors: ['#gen-image'], tag: 'button', desc: '按钮 "图片"' };
+  const run = async (steps) => {
+    await win.__pageRecorderRuntime({ startUrl: 'https://app.test/page', apis: [], steps }, {}, {}, { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1, optionalTimeout: 60, findTimeout: 100 });
+    const t0 = Date.now();
+    const r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
+    return { r, ms: Date.now() - t0 };
+  };
+  let { r, ms } = await run([{ type: 'click', desc: '点击 图片', target }]);
+  assert.equal(r.ok, false);
+  assert.ok(ms < 450, `没设等待按默认 100ms 判失败，用了 ${ms}ms`);
+  assert.doesNotMatch(r.error, /等了/);
+  ({ r, ms } = await run([{ type: 'click', desc: '点击 图片', target, maxWait: 600 }]));
+  assert.equal(r.ok, false);
+  assert.ok(ms >= 550, `设了 600ms 要等够，只等了 ${ms}ms`);
+  assert.match(r.error, /找不到元素.*等了 1 秒/);
+  ({ r, ms } = await run([{ type: 'click', optional: true, desc: '点击 图片', target, maxWait: 400 }, { type: 'navigate', url: 'https://app.test/page', desc: '打开页面' }]));
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.log[0].skipped, true);
+  assert.ok(ms >= 350, `可选步骤设了 400ms 要等够再跳过，只等了 ${ms}ms`);
+});
+
+test('exporter: 步骤上设的 maxWait 带进回放包、写进步骤说明；乱填的不认，超过 10 分钟按 10 分钟', () => {
+  const click = (id, ts, extra) => Object.assign({ kind: 'step', id, ts, type: 'click', target: { selectors: ['#' + id], tag: 'button', text: '按钮' + id, desc: '按钮 "' + id + '"' } }, extra);
+  const events = [
+    { kind: 'step', id: 'n', ts: 1, type: 'navigate', url: 'https://app.test/' },
+    click('a', 2, { maxWait: 180000 }),
+    click('b', 3, { maxWait: 'abc' }),
+    click('c', 4, { maxWait: 9e9, optional: true }),
+  ];
+  const out = PR_EXPORTER.build(events, {}, { startUrl: 'https://app.test/' });
+  const steps = out.bundle.recording.steps;
+  assert.equal(steps[1].maxWait, 180000);
+  assert.equal(steps[2].maxWait, undefined);
+  assert.equal(steps[3].maxWait, 600000);
+  assert.match(out.analysis.steps[1].desc, /（最多等 180 秒）$/);
+  assert.doesNotMatch(out.analysis.steps[2].desc, /最多等/);
+  assert.match(out.analysis.steps[3].desc, /（可选：最多等 600 秒，没有就跳过）$/);
+  new vm.Script(out.script);
+  assert.match(out.script, /"maxWait": ?180000/, '导出的控制台脚本也带着');
+});
+
 test('runtime: 合成模式下空文本 confirm("") 不会误匹配跨步骤录制的非空弹窗', async () => {
   const { win } = createRuntimeEnv({ href: 'https://app.test/' });
   win.confirm = () => { throw new Error('original confirm should be intercepted'); };

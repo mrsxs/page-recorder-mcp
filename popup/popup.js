@@ -358,7 +358,7 @@ function renderTimeline() {
     const liCls = (sel + (e.optional && !sub ? ' optional' : '') + (sub ? ' member' : '') + (e.id === freshId ? ' is-new' : '')).trim();
     // 合成步骤的类型徽标显示「合成」，原来的类型（日期、选择、双击…）放到悬停提示里
     return `<li class="${liCls}" data-id="${esc(e.id)}">${pick(e)}<span class="ico"><span class="badge ${cls}"${kids ? ` title="${esc(typeLabel(e))}"` : ''}>${kids ? '合成' : esc(typeLabel(e))}</span></span>
-      <div class="body"><div class="main" title="${esc(PR_EXPORTER.stepDesc(e))}">${esc(PR_EXPORTER.stepDesc(e))}${frameTag}${e.optional && !sub ? '<span class="opttag">可选 · 没有就跳过</span>' : ''}</div>
+      <div class="body"><div class="main" title="${esc(PR_EXPORTER.stepDesc(e))}">${esc(PR_EXPORTER.stepDesc(e))}${frameTag}${e.optional && !sub ? '<span class="opttag">可选 · 没有就跳过</span>' : ''}${!sub && PR_EXPORTER.stepWait(e) ? `<span class="opttag" title="回放时找这一步的元素最多等这么久（默认 10 秒），AI 用 set_step_wait 设的">最多等 ${Math.round(PR_EXPORTER.stepWait(e) / 1000)} 秒</span>` : ''}</div>
       ${e.target && !kids ? `<div class="sub" title="${esc((e.target.selectors || []).join('\n'))}">${esc((e.target.selectors || [])[0] || '')}</div>` : !e.target && cls === 't-nav' && e.url ? `<div class="sub" title="${esc(e.url)}">${esc(String(e.url).replace(/^https?:\/\//, ''))}</div>` : ''}${grp}</div>
       ${opt}${del(e)}</li>`;
   }).join('');

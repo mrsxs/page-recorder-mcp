@@ -265,6 +265,31 @@ test('merge_recordings：各段原样交给扩展；两个浏览器连着时按�
   }, other);
 });
 
+test('set_step_wait：原样交给扩展；数组写成字符串也认；空的直接报错。run_recording 没给 timeout_ms 时让扩展按等待放宽总时长', async () => {
+  await withBridge(library(1), [], async ({ rpc, tool }) => {
+    assert.ok((await rpc('tools/list', {})).tools.some((t) => t.name === 'set_step_wait'));
+    const waits = [{ step: 9, seconds: 180 }];
+    let got = await tool('set_step_wait', { recording: 'rec0', waits });
+    assert.ok(!got.err, got.text);
+    let r = JSON.parse(got.text).got;
+    assert.equal(r.recording, 'rec0');
+    assert.deepEqual(r.waits, waits);
+    got = await tool('set_step_wait', { recording: 'rec0', waits: JSON.stringify(waits) });
+    assert.ok(!got.err, got.text);
+    assert.deepEqual(JSON.parse(got.text).got.waits, waits);
+    got = await tool('set_step_wait', { recording: 'rec0', waits: [] });
+    assert.ok(got.err);
+    assert.match(got.text, /waits 至少给一项/);
+
+    r = JSON.parse((await tool('run_recording', { recording: 'rec0' })).text).got;
+    assert.equal(r.timeoutAuto, true);
+    assert.equal(r.timeout, 180000);
+    r = JSON.parse((await tool('run_recording', { recording: 'rec0', timeout_ms: 60000 })).text).got;
+    assert.equal(r.timeoutAuto, false);
+    assert.equal(r.timeout, 60000);
+  });
+});
+
 test('起始地址带会过期参数的脚本：__run 多一个 start_url，单独交给扩展，不混进输入参数；run_recording 也能传', async () => {
   const lib = library(2);
   lib[0].dynamicStart = true;
