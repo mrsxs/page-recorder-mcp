@@ -471,17 +471,18 @@ test('换 Google 账号跑：googleAccount 认 /u/N 和 authuser（没写是 0 �
   assert.equal(PR_EXPORTER.googleAccount('https://example.com/u/4/app'), '');
 
   const { win } = createRuntimeEnv({ href: 'https://gemini.google.com/u/4/app' });
-  const cfg = { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1, googleAccount: { from: '0', to: '4' } };
+  const cfg = { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, stepDelay: 1, googleAccount: { from: '0', to: '4', host: 'gemini.google.com' } };
   await win.__pageRecorderRuntime({ startUrl: 'https://gemini.google.com/app', apis: [], steps: [
     { type: 'navigate', url: 'https://gemini.google.com/app/abc123def', jump: true, desc: '打开会话' },
     { type: 'navigate', url: 'https://example.com/u/0/x', jump: true, desc: '别的网站不动' },
+    { type: 'navigate', url: 'https://docs.google.com/document/d/abc', jump: true, desc: '别的 Google 服务（账号写在路径中间）不动' },
   ] }, {}, {}, cfg);
   const seen = [];
   const desc = Object.getOwnPropertyDescriptor(win.location, 'href');
   Object.defineProperty(win.location, 'href', { get: desc.get, set(v) { seen.push(String(v)); desc.set.call(this, v); }, configurable: true });
   const r = JSON.parse(JSON.stringify(await win.__PR__.replay({ from: 0 })));
   assert.equal(r.ok, true, r.error);
-  assert.deepEqual(seen, ['https://gemini.google.com/u/4/app/abc123def', 'https://example.com/u/0/x']);
+  assert.deepEqual(seen, ['https://gemini.google.com/u/4/app/abc123def', 'https://example.com/u/0/x', 'https://docs.google.com/document/d/abc']);
 
   // 反过来：在 4 号录的，这次用默认账号
   const env2 = createRuntimeEnv({ href: 'https://gemini.google.com/app' });
@@ -490,6 +491,21 @@ test('换 Google 账号跑：googleAccount 认 /u/N 和 authuser（没写是 0 �
   ] }, {}, {}, Object.assign({}, cfg, { googleAccount: { from: '4', to: '0' } }));
   await env2.win.__PR__.replay({ from: 0 });
   assert.equal(env2.win.location.href, 'https://gemini.google.com/app/abc123def?pageId=none');
+});
+
+test('exporter: 录制结束时还没完成的请求（长连接、只发不收的上报，状态 0）不列进这一步要等的接口', () => {
+  const req = (id, ts, url, status) => ({ kind: 'request', id, ts, endTs: ts + 5, via: 'xhr', method: 'GET', url, pageUrl: 'https://app.test/', requestHeaders: {}, status, responseHeaders: { 'content-type': 'application/json' }, responseBody: status ? { type: 'json', value: { ok: true } } : undefined });
+  const events = [
+    { kind: 'step', id: 's1', ts: 1, type: 'navigate', url: 'https://app.test/' },
+    { kind: 'step', id: 's2', ts: 100, type: 'click', target: { selectors: ['#go'], tag: 'button', text: '搜索' } },
+    req('r1', 200, 'https://app.test/api/search?q=1', 200),
+    req('r2', 210, 'https://app.test/channel/poll?RID=rpc', 0),
+  ];
+  const out = PR_EXPORTER.build(events, {}, { startUrl: 'https://app.test/' });
+  const names = out.analysis.apis.map((a) => a.name);
+  const waits = out.bundle.recording.steps[1].waitFor.map((i) => names[i]);
+  assert.ok(waits.some((n) => /api\/search/.test(n)), JSON.stringify(waits));
+  assert.ok(!waits.some((n) => /channel\/poll/.test(n)), '没完成的不等：' + JSON.stringify(waits));
 });
 
 test('exporter: 步骤上设的 maxWait 带进回放包、写进步骤说明；乱填的不认，超过 10 分钟按 10 分钟', () => {

@@ -1474,7 +1474,9 @@ async function runRecording(item, opts) {
   const fromAcct = PR_EXPORTER.googleAccount(b.recording.startUrl);
   const toAcct = opts.startUrl ? PR_EXPORTER.googleAccount(opts.startUrl) : '';
   const switchedAccount = !!(fromAcct && toAcct && fromAcct !== toAcct);
-  if (switchedAccount) opts = Object.assign({}, opts, { config: Object.assign({}, opts.config, { googleAccount: { from: fromAcct, to: toAcct } }) });
+  let startHost = '';
+  try { startHost = new URL(b.recording.startUrl).hostname; } catch (e) { /* ignore */ }
+  if (switchedAccount) opts = Object.assign({}, opts, { config: Object.assign({}, opts.config, { googleAccount: { from: fromAcct, to: toAcct, host: startHost } }) });
   const unknownNames = Object.keys(given).filter((k) => !Object.hasOwn(b.params, k));
   if (unknownNames.length) throw new Error(`这条录制没有这些输入参数：${unknownNames.join('、')}。可用的参数：${Object.keys(b.params).join('、') || '（无）'}`);
   const changed = changedParams(b, given);

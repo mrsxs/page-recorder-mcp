@@ -571,14 +571,17 @@ async function listAll(params, timeoutMs, browser) {
 // 按录制找实例的方法（mergeRecordings 按第一段的脚本找）；importPackage 不带录制，多个实例时必须指定 browser
 const RECORDING_METHODS = new Set(['get', 'script', 'run', 'call', 'saveDocs', 'setStepWaits', 'runBudget', 'exportPackage', 'mergeRecordings']);
 // 回放没给 timeout_ms 时由扩展定总时长（默认 3 分钟，加上各步设的等待，最多 30 分钟）：先问扩展这条脚本要多久，
-// 按它等，多等 30 秒。问不到（旧版扩展、脚本名不对）就照旧等 3 分半，扩展中途没了也不会让调用方挂半小时
+// 按它等，多等 30 秒，扩展中途没了也不会让调用方挂半小时。旧版扩展不认 runBudget：它也不认步骤等待，照旧等 3 分半；
+// 别的原因问不到（扩展忙、超时）不知道要多久，按最长的等，免得这边先报超时、那边还在跑，AI 重试又做一遍
 async function autoRunWait(recording, browser) {
   try {
     const r = await extCall('runBudget', { recording }, 15000, browser);
     const ms = Number(r && r.ms);
     if (ms > 0) return Math.min(1800000, ms) + 30000;
-  } catch (e) { /* 旧版扩展不认 runBudget */ }
-  return 210000;
+  } catch (e) {
+    if (/未知方法 runBudget/.test(String(e && e.message))) return 210000;
+  }
+  return 1800000 + 30000;
 }
 async function pickConn(method, params, browser) {
   if (browser) return connByBrowser(browser, 35000);
