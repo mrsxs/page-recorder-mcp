@@ -28,7 +28,29 @@ const DEFAULT_SETTINGS = {
   autoReceiveShared: false, // 别的环境共享的脚本自动收进来，不用在脚本库里点「接收」
 };
 
-const TRACKING = /google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|googlesyndication|hm\.baidu\.com|cnzz\.com|umeng\.com|umengcloud|sentry\.io|ingest\.sentry|\/sentry\/api|hotjar\.|segment\.(io|com)|mixpanel\.com|amplitude\.com|clarity\.ms|facebook\.com\/tr|connect\.facebook\.net|bat\.bing\.com|newrelic\.com|nr-data\.net|datadoghq|browser-intake|growingio|sensorsdata|arms-retcode|mmstat\.com|zhugeio|fullstory\.com|intercom\.io|bytedance\.com\/.*\/(log|monitor)|mcs\.zijieapi|snssdk\.com\/.*log|log\.zhihu|\/collect\?v=|\/gen_204|\/log204|beacon/i;
+// 统计、埋点、监控请求。只和请求的域名、路径比：以前拿整个地址比，路径或参数里带 beacon、sensorsdata 这类字样的业务接口、
+// 参数里带着别的地址的接口，都被当成埋点丢了，没有任何提示
+// 这些服务的域名（beacon 只认域名里单独的一段：beacon.example.com）
+const TRACKING_HOST = /google-analytics\.com|googletagmanager\.com|analytics\.google\.com|doubleclick\.net|googlesyndication|hm\.baidu\.com|cnzz\.com|umeng\.com|umengcloud|sentry\.io|ingest\.sentry|hotjar\.|segment\.(io|com)|mixpanel\.com|amplitude\.com|clarity\.ms|connect\.facebook\.net|bat\.bing\.com|newrelic\.com|nr-data\.net|datadoghq|browser-intake|growingio|sensorsdata|arms-retcode|mmstat\.com|zhugeio|fullstory\.com|intercom\.io|mcs\.zijieapi|log\.zhihu|(^|\.)beacons?[-.]/i;
+// 域名和路径都对上才算的
+const TRACKING_HOST_PATH = [[/(^|\.)facebook\.com$/i, /^\/tr(\/|$)/i], [/bytedance\.com/i, /^\/.*\/(log|monitor)/i], [/snssdk\.com/i, /log/i]];
+// 自建的、经自己域名转发的上报地址：只和路径比。beacon 要是路径最后一段（/rum/beacon、/beacon.gif；/api/beacon/device/list 是业务接口）
+const TRACKING_PATH = /\/sentry\/api|\/gen_204|\/log204|(^|[/_.-])beacon(\.\w+)*\/?$/i;
+const trackingHost = (host, path) => TRACKING_HOST.test(host) || TRACKING_HOST_PATH.some(([h, p]) => h.test(host) && (path == null || p.test(path)));
+function isTracking(r) {
+  let u;
+  try { u = new URL(r.url); } catch (e) { return false; }
+  // /collect 要带着 v= 参数才算（GA 的上报协议，常经自己的域名转发）
+  if (TRACKING_PATH.test(u.pathname) || (/\/collect$/i.test(u.pathname) && /^\?v=/i.test(u.search))) return true;
+  if (!trackingHost(u.hostname, u.pathname)) return false;
+  // 录的就是这些服务自己的后台（在友盟、Sentry、神策的控制台上录）：用户录的那个页面自己就在这些域名上，它发给本站的是业务接口。
+  // 子框架里发的看顶层页面，不看框架自己的地址（嵌在普通网站里的统计 iframe 发给自己域名的还是埋点）
+  const page = r.topUrl || (r.frameUrl ? '' : r.pageUrl);
+  try { return !(typeof page === 'string' && page && siteOf(page) === siteOf(u.href) && trackingHost(new URL(page).hostname)); } catch (e) { return true; }
+}
+// 地址本身是静态文件的：只看路径（参数的值以 .png、.js 结尾，或参数里带着别的地址的查询接口不算）
+const STATIC_EXT = /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|map|wasm)$/i;
+const pathOf = (url) => { try { return new URL(url).pathname; } catch (e) { return String(url).split(/[?#]/)[0]; } };
 const STATIC_CT = /^(image|font|audio|video)\/|text\/css|wasm/i;
 
 // 令牌、回放编号、offsetId 都靠它生成：用密码学随机数，不能被页面预测
@@ -366,6 +388,8 @@ async function doNetFlush(all, onlyTabId) {
     if (onlyTabId != null && r.tabId !== onlyTabId) { wait.push(r); continue; }
     if (!netTabs(c).includes(r.tabId)) continue;
     if (!all && onlyTabId == null && now - r.endTs < 2500) { wait.push(r); continue; }
+    // 子框架里发的：这里的 pageUrl 是那个框架的地址，不是用户录的页面，不能凭它算成“在这些服务自己的后台上录”
+    if (r.frameId && c.settings.ignoreTracking && isTracking({ url: r.url })) continue;
     try {
       // 先按入库的方式脱敏再比：钩子那条存的是脱敏后的地址（sign=…已经换成标记），拿原始地址比永远对不上
       const ev = PR_EXPORTER.scrubRequest(netEvent(r, c), await secretsOf(), c.settings.maskPasswords !== false, c.settings.maskHeaders !== false);
@@ -420,14 +444,14 @@ load().then((c) => { if (!c.state.recording) netListen(false); });
 // ======================= 录制控制 =======================
 function keepRequest(r, s) {
   if (!r.url || !(/^https?:/i.test(r.url) || (r.via === 'websocket' && /^wss?:/i.test(r.url)))) return false;
-  if (s.ignoreTracking && TRACKING.test(r.url)) return false;
+  if (s.ignoreTracking && isTracking(r)) return false;
   if (s.excludePattern) { try { if (new RegExp(s.excludePattern, 'i').test(r.url)) return false; } catch (e) { /* bad regex */ } }
   if (s.dataOnly && r.method === 'GET' && r.via !== 'jsonp') {
     const h = r.responseHeaders || {};
     const ct = h['content-type'] || '';
     // 静态资源：图片、字体、音视频、样式、wasm，和地址本身就是静态文件的。返回类型是 javascript 的可能是 JSONP、
     // 是 octet-stream 的多半是导出的文件：地址不像静态文件就留下；明确是下载（attachment）的都留下
-    if (!/attachment/i.test(h['content-disposition'] || '') && (STATIC_CT.test(ct) || /\.(js|mjs|css|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|map|wasm)(\?|$)/i.test(r.url))) return false;
+    if (!/attachment/i.test(h['content-disposition'] || '') && (STATIC_CT.test(ct) || STATIC_EXT.test(pathOf(r.url)))) return false;
   }
   return true;
 }
@@ -1153,15 +1177,38 @@ async function realInputAction(tabId, a) {
 }
 
 // ---------- iframe：按录制时的框架地址找到当前页面里对应的框架 ----------
-// 源、路径、hash 路由、路由参数（mod 等）必须一致；其余参数（如每次不同的 cMKey）只用来在多个候选里挑最像的
+// 源、路径、hash 路由、路由参数（mod 等）必须一致；其余参数（如每次不同的 cMKey）只用来在多个候选里挑最像的。
+// 路径、hash 路由里每次不同的编号（/order/detail/1001、#/order/1001，新建一单、换一单就变）不算不一致：
+// 段数一样、不同的段两边都是编号，就还是那个页面，只是分数比一字不差的低
 const FRAME_ROUTE_KEY = /^(mod|module|act|action|method|route|op|cmd|do|service|api|func|ctl|controller|m|c|a|r|s)$/i;
+// 编号：和回放引擎（lib/runtime.js）的 idSeg 一样，3 位以上数字、8 位以上十六进制、或 12 位以上字母数字混排（report-2024、page-2x 这种不算）
+const idSeg = (x) => /^\d{3,}$/.test(x) || /^[0-9a-f]{8,}$/i.test(x) || (/^[\w-]{12,}$/.test(x) && /\d/.test(x) && /[a-z]/i.test(x));
+// 两段都是编号、而且是同一种编号：按 - _ 拆成节逐节比，不同的节两边都得像编号（带数字，或 4 位以上十六进制）。
+// order-detail-v2 和 order-create-v2 这种名字里带数字的是两个页面，不算只差编号
+const idChunk = (c) => /\d/.test(c) || /^[0-9a-f]{4,}$/i.test(c);
+function sameId(x, y) {
+  if (!idSeg(x) || !idSeg(y)) return false;
+  const cx = x.split(/[-_]/);
+  const cy = y.split(/[-_]/);
+  return cx.length === cy.length && cx.every((c, k) => c === cy[k] || (idChunk(c) && idChunk(cy[k])));
+}
+// 2 = 一字不差，1 = 只差编号段，0 = 不是同一个页面
+function sameRoute(p, q) {
+  if (p === q) return 2;
+  const sa = p.split('/');
+  const sb = q.split('/');
+  return sa.length === sb.length && sa.every((x, k) => x === sb[k] || sameId(x, sb[k])) ? 1 : 0;
+}
 function frameScore(recUrl, curUrl) {
   let a;
   let b;
   try { a = new URL(recUrl); b = new URL(curUrl); } catch (e) { return -1; }
   const [ah, aq] = a.hash.split('?');
   const [bh, bq] = b.hash.split('?');
-  if (a.origin !== b.origin || a.pathname !== b.pathname || ah !== bh) return -1;
+  if (a.origin !== b.origin) return -1;
+  const path = sameRoute(a.pathname, b.pathname);
+  const route = sameRoute(ah, bh);
+  if (!path || !route) return -1;
   let s = 1;
   for (const [A, B] of [[a.searchParams, b.searchParams], [new URLSearchParams(aq || ''), new URLSearchParams(bq || '')]]) {
     for (const k of new Set([...A.keys(), ...B.keys()])) {
@@ -1170,7 +1217,8 @@ function frameScore(recUrl, curUrl) {
       if (same && A.has(k)) s += 1;
     }
   }
-  return s;
+  // 只差编号的：分数压到 0.5 以下，比任何一字不差的都低（藏着的一字不差的也比它优先），几个都只差编号时再看参数、看显示着没有
+  return path === 2 && route === 2 ? s : Math.min(0.4, s / 100);
 }
 async function listFrames(tabId) {
   const res = await Promise.race([
@@ -1179,18 +1227,35 @@ async function listFrames(tabId) {
   ]);
   return (res || []).filter((r) => r && r.result && typeof r.result.url === 'string').map((r) => ({ frameId: r.frameId, url: r.result.url, ready: r.result.ready, shown: r.result.shown !== false }));
 }
+// 只差编号的框架不马上用：录的那个框架可能正在打开（多标签页布局里旧单号的标签页还在），先等一等一字不差的；
+// 而且只认显示着的（藏着的、编号又不同的，多半是别的单子的旧标签页）。等过一次用上了的记下来，同一个标签页里下次不用再等
+const LOOSE_FRAME_WAIT = 2000;
+const looseFrames = new Map(); // “标签页 录制时的地址” → 上次用上的那个框架的地址
 async function findFrame(tabId, url, timeout) {
-  const end = Date.now() + timeout;
+  const start = Date.now();
+  const end = start + timeout;
+  const key = tabId + ' ' + url;
   for (;;) {
     const frames = await listFrames(tabId);
+    const waited = Date.now() - start >= Math.min(LOOSE_FRAME_WAIT, timeout);
     let best = null;
     for (const f of frames) {
       if (f.frameId === 0) continue; // 录的是 iframe 里的步骤，不能落到顶层页面
+      const fs = frameScore(url, f.url);
+      const loose = fs > 0 && fs < 1;
+      if (loose && !(f.shown && (waited || looseFrames.get(key) === f.url))) continue;
       // 同一个地址的 iframe 有好几个（后台的多标签页布局，旧标签页藏着）：优先显示着的
-      const sc = frameScore(url, f.url) + (f.shown ? 0.5 : 0);
-      if (sc > 0 && (!best || sc > best.sc)) best = Object.assign({ sc }, f);
+      const sc = fs + (f.shown ? 0.5 : 0);
+      if (sc > 0 && (!best || sc > best.sc)) best = Object.assign({ sc, loose }, f);
     }
-    if (best && (best.ready === 'complete' || Date.now() > end)) return best.frameId;
+    if (best && (best.ready === 'complete' || Date.now() > end)) {
+      looseFrames.delete(key);
+      if (best.loose) {
+        looseFrames.set(key, best.url);
+        if (looseFrames.size > 50) looseFrames.delete(looseFrames.keys().next().value);
+      }
+      return best.frameId;
+    }
     if (Date.now() > end) throw new Error(`页面里找不到 iframe ${url}（当前框架：${frames.map((f) => f.url).join('、') || '无'}）`);
     await sleep(400);
   }
@@ -3220,13 +3285,13 @@ async function handleMessage(msg, sender) {
         }
         // 不是录制中的标签页：回放抓包时收下请求
         const cap = sender.tab && captures.get(sender.tab.id);
-        if (cap && ev.kind === 'request' && keepRequest(ev, c.settings)) addCapture(cap, ev, sender);
+        if (cap && ev.kind === 'request' && keepRequest(senderUrls(ev, sender), c.settings)) addCapture(cap, ev, sender);
         return { ignored: !cap };
       }
       // 回放中的标签页：真实输入产生的步骤和请求都不能混进当前录制（若开启了回放抓包则交给 captures）
       if (runningTabs.has(sender.tab.id)) {
         const cap = captures.get(sender.tab.id);
-        if (cap && ev.kind === 'request' && keepRequest(ev, c.settings)) addCapture(cap, ev, sender);
+        if (cap && ev.kind === 'request' && keepRequest(senderUrls(ev, sender), c.settings)) addCapture(cap, ev, sender);
         return { ignored: true };
       }
       // 来自 iframe：步骤记下所在框架（回放时按地址找到这个框架再执行）；请求的页面地址见 senderUrls

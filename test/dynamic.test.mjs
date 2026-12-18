@@ -1178,3 +1178,188 @@ test('runtime: 带文件的表单用 files 传文件内容（base64）才发；�
   assert.deepEqual(fetchCalls.pop().init.body.getAll('file').map((x) => x.name), ['a.png', 'b.png']);
   await assert.rejects(rt.api.call('upload', { files: { file: { name: 'x' } } }), /name 和 base64/);
 });
+
+// ======================= 请求过滤（background.js 的 keepRequest） =======================
+
+test('请求过滤：埋点只和域名、路径比——路径或参数里带 beacon、sensorsdata 字样的业务接口，在友盟、Sentry 这类后台上录的接口都留下；真的埋点照样丢', () => {
+  const bg = loadBackground([]);
+  const s = { ignoreTracking: true, dataOnly: true };
+  const keep = (url, pageUrl = 'https://erp.example.com/home') => bg.keepRequest({ method: 'GET', url, pageUrl, responseHeaders: { 'content-type': 'application/json' } }, s);
+  // 字样只出现在业务接口的路径、参数里
+  for (const url of [
+    'https://erp.example.com/api/beacon/device/list?page=1',
+    'https://erp.example.com/api/device/list?source=beaconhouse',
+    'https://erp.example.com/api/sensorsdata/report?id=7',
+    'https://erp.example.com/api/order/list?from=sentry.io',
+    'https://erp.example.com/api/jump?target=https%3A%2F%2Fwww.google-analytics.com%2Fcollect',
+    'https://erp.example.com/api/jump?target=https://hm.baidu.com/hm.js',
+    'https://erp.example.com/api/orders/collect?orderId=7',
+  ]) assert.equal(keep(url), true, url);
+  // 录的就是这些服务自己的后台：页面在它的域名上，发给本站的是业务接口
+  for (const [url, pageUrl] of [
+    ['https://web.umeng.com/main.php?c=site&a=overview&ajax=module', 'https://web.umeng.com/main.php?c=site&a=frame'],
+    ['https://sentry.io/api/0/organizations/acme/issues/?query=is%3Aunresolved', 'https://acme.sentry.io/issues/'],
+    ['https://www.growingio.com/api/v2/projects/list', 'https://www.growingio.com/projects'],
+    ['https://app.datadoghq.com/api/v1/dashboard/lists', 'https://app.datadoghq.com/dashboard/lists'],
+    ['https://mixpanel.com/api/app/projects/7/insights', 'https://mixpanel.com/project/7/view/insights'],
+    ['https://ads.bytedance.com/api/v1/log/export?id=7', 'https://ads.bytedance.com/console'],
+  ]) assert.equal(keep(url, pageUrl), true, url);
+  // 子框架里发的看顶层页面：后台自己页面里的子框架发的留下；嵌在普通网站里的统计 iframe 发给自己域名的还是埋点
+  const inFrame = (url, frameUrl, topUrl) => bg.keepRequest({ method: 'GET', url, pageUrl: frameUrl, frameUrl, topUrl, responseHeaders: {} }, s);
+  assert.equal(inFrame('https://web.umeng.com/api/report', 'about:blank', 'https://web.umeng.com/main.php'), true);
+  assert.equal(inFrame('https://in.hotjar.com/api/v2/client/sites/7/visit-data', 'https://vars.hotjar.com/box.html', 'https://shop.example.com/cart'), false);
+  assert.equal(inFrame('https://td.doubleclick.net/td/rul/7', 'https://td.doubleclick.net/td/fls/rul', 'https://shop.example.com/cart'), false);
+  assert.equal(inFrame('https://in.hotjar.com/api/v2/client/sites/7/visit-data', 'https://vars.hotjar.com/box.html', undefined), false, '不知道顶层页面是哪个：不算');
+  // 真的埋点、监控上报：别的网站发给这些服务的，和经自己域名转发的上报地址
+  for (const url of [
+    'https://www.google-analytics.com/g/collect?v=2&tid=G-1',
+    'https://hm.baidu.com/hm.gif?si=1',
+    'https://o1.ingest.sentry.io/api/7/envelope/',
+    'https://web.umeng.com/api/report',
+    'https://beacon.example.com/v1/push',
+    'https://beacons.gcp.gvt2.com/domainreliability/upload',
+    'https://www.facebook.com/tr/?id=1&ev=PageView',
+    'https://erp.example.com/rum/beacon',
+    'https://erp.example.com/log/beacon.gif?t=1',
+    'https://erp.example.com/g/collect?v=2&tid=G-1',
+    'https://erp.example.com/sentry/api/7/envelope/',
+    'https://erp.example.com/gen_204?x=1',
+  ]) assert.equal(keep(url), false, url);
+  // 在百度自己的页面上，百度统计的上报照样是埋点（发请求的页面不在统计服务的域名上）
+  assert.equal(keep('https://hm.baidu.com/hm.gif?si=1', 'https://www.baidu.com/s?wd=x'), false);
+  // facebook.com 只有 /tr 是埋点
+  assert.equal(keep('https://www.facebook.com/api/graphql/?doc_id=1', 'https://www.facebook.com/'), true);
+  // 关掉「忽略统计、埋点请求」就都留下
+  assert.equal(bg.keepRequest({ method: 'GET', url: 'https://www.google-analytics.com/g/collect?v=2', responseHeaders: {} }, { ignoreTracking: false }), true);
+});
+
+test('请求过滤：静态文件只看路径的后缀——参数的值以 .png、.js 结尾、参数里带着别的地址的查询接口留下', () => {
+  const bg = loadBackground([]);
+  const s = { ignoreTracking: true, dataOnly: true };
+  const keep = (url, headers = { 'content-type': 'application/json' }, method = 'GET') => bg.keepRequest({ method, url, pageUrl: 'https://erp.example.com/home', responseHeaders: headers }, s);
+  for (const url of [
+    'https://erp.example.com/api/file/info?name=report.png',
+    'https://erp.example.com/api/file/info?path=/static/app.js',
+    'https://erp.example.com/api/proxy?target=https://cdn.example.com/a.js?v=2&id=7',
+    'https://erp.example.com/api/list?sort=a.css#tab.svg',
+  ]) assert.equal(keep(url), true, url);
+  // 地址本身是静态文件的照样不留；返回类型是图片的也不留
+  assert.equal(keep('https://erp.example.com/static/app.js?v=3'), false);
+  assert.equal(keep('https://erp.example.com/img/logo.png'), false);
+  assert.equal(keep('https://erp.example.com/api/qrcode?id=7', { 'content-type': 'image/png' }), false);
+  // 明确是下载的、不是 GET 的不受这条影响
+  assert.equal(keep('https://erp.example.com/export/report.png', { 'content-type': 'image/png', 'content-disposition': 'attachment; filename=report.png' }), true);
+  assert.equal(keep('https://erp.example.com/upload/a.png', { 'content-type': 'application/json' }, 'POST'), true);
+});
+
+// ======================= iframe 定位（background.js 的 frameScore / findFrame） =======================
+
+test('iframe 定位：路径、hash 路由里的编号每次不同也认得出是同一个页面；别的段不同、段数不同、路由参数不同的不认', () => {
+  const bg = loadBackground([]);
+  const score = (a, b) => bg.frameScore(a, b);
+  const rec = 'https://erp.test/order/detail/1001?tab=goods';
+  // 一字不差
+  assert.ok(score(rec, rec) >= 1);
+  // 只差编号：认得出，分数比任何一字不差的都低
+  for (const [a, b] of [
+    [rec, 'https://erp.test/order/detail/2002?tab=goods'],
+    ['https://erp.test/app#/order/1001/edit', 'https://erp.test/app#/order/2002/edit'],
+    ['https://erp.test/app#/order/1001?from=list', 'https://erp.test/app#/order/2002?from=list'],
+    ['https://erp.test/doc/9f8e7d6c5b4a/view', 'https://erp.test/doc/0a1b2c3d4e5f/view'],
+    ['https://erp.test/doc/ord-20240101-ab12/view', 'https://erp.test/doc/ord-20250630-cd34/view'],
+    ['https://erp.test/doc/123e4567-e89b-12d3-a456-426614174000', 'https://erp.test/doc/9b2c1d3e-ffab-4c5d-8e9f-0a1b2c3d4e5f'],
+    ['https://erp.test/doc/aB3xY9kQzLmN', 'https://erp.test/doc/Zx81kd92LmQp'],
+  ]) {
+    const sc = score(a, b);
+    assert.ok(sc > 0 && sc < 0.5, `${a} → ${b}：${sc}`);
+  }
+  // 参数对得上的多，分数高（几个都只差编号时挑最像的）
+  assert.ok(score(rec, 'https://erp.test/order/detail/2002?tab=goods') > score(rec, 'https://erp.test/order/detail/2002?tab=log'));
+  // 不是编号的段不同、一边是编号一边不是、段数不同：不是同一个页面
+  for (const [a, b] of [
+    [rec, 'https://erp.test/order/list/1001?tab=goods'],
+    [rec, 'https://erp.test/order/detail/new?tab=goods'],
+    [rec, 'https://erp.test/order/detail/1001/print?tab=goods'],
+    ['https://erp.test/report/2024', 'https://erp.test/report/list'],
+    ['https://erp.test/app#/order/1001', 'https://erp.test/app#/goods/1001'],
+    ['https://erp.test/page-2x', 'https://erp.test/page-3x'],
+    // 名字里带数字的长路径是两个页面，不是同一个页面换了编号
+    ['https://erp.test/app/order-detail-v2', 'https://erp.test/app/order-create-v2'],
+    ['https://erp.test/wizard/step1-basic-info', 'https://erp.test/wizard/step2-price-info'],
+    ['https://erp.test/doc/ord-20240101-ab12', 'https://erp.test/doc/20240101-ord-ab12'],
+    [rec, 'https://other.test/order/detail/1001?tab=goods'],
+  ]) assert.equal(score(a, b), -1, `${a} → ${b}`);
+  // 路由参数（mod、action 这些）不同还是不认，编号对上了也一样
+  assert.equal(score('https://erp.test/index.php?mod=order&id=1', 'https://erp.test/index.php?mod=goods&id=1'), -1);
+  assert.equal(score('https://erp.test/order/1001?act=edit', 'https://erp.test/order/2002?act=view'), -1);
+  // 只有参数里的编号不同（原来就支持）：还是按一字不差算
+  assert.ok(score('https://erp.test/order/detail?id=1001&cMKey=a', 'https://erp.test/order/detail?id=2002&cMKey=b') >= 1);
+});
+
+test('iframe 定位：回放时框架地址里的单号换了也找得到——先等一等一字不差的，只用显示着的；用过一次的下次不再等；都对不上才报找不到', async () => {
+  const bg = loadBackground([]);
+  let polls = 0;
+  // 每次查框架列表时给哪些框架：传几组就按顺序给，给完了一直给最后一组
+  const frames = (...rounds) => {
+    polls = 0;
+    bg.listFrames = async () => {
+      const list = rounds[Math.min(polls++, rounds.length - 1)];
+      return [{ frameId: 0, url: 'https://erp.test/shell', shown: true, ready: 'complete' }, ...list.map(([frameId, url, shown]) => ({ frameId, url, shown, ready: 'complete' }))];
+    };
+  };
+  const rec = 'https://erp.test/order/detail/1001';
+  // 一字不差的马上用，藏着也比只差编号的优先（多标签页布局：录的那个单号的标签页藏着、别的单号的显示着）
+  frames([[5, 'https://erp.test/order/detail/2002', true], [7, rec, false]]);
+  assert.equal(await bg.findFrame(1, rec, 5000), 7);
+  assert.equal(polls, 1);
+  // 只差编号的不马上用：录的那个框架正在打开（旧单号的标签页还显示着），等到了就用它
+  frames([[5, 'https://erp.test/order/detail/2002', true]], [[5, 'https://erp.test/order/detail/2002', false], [8, rec, true]]);
+  assert.equal(await bg.findFrame(1, rec, 5000), 8);
+  assert.equal(polls, 2);
+  // 等过了还是只有编号不同的：用显示着的那个
+  frames([[3, 'https://erp.test/order/list', true], [5, 'https://erp.test/order/detail/2002', false], [9, 'https://erp.test/order/detail/3003', true]]);
+  assert.equal(await bg.findFrame(1, rec, 200), 9);
+  assert.equal(polls, 2, '第一次查到不用，等过了才用');
+  // 同一个标签页里再找同一个录制地址：上次用上的那个框架还在，不用再等；换了标签页照样要等
+  assert.equal(await bg.findFrame(1, rec, 5000), 9);
+  assert.equal(polls, 3);
+  frames([[9, 'https://erp.test/order/detail/3003', true]]);
+  assert.equal(await bg.findFrame(2, rec, 200), 9);
+  assert.equal(polls, 2);
+  // hash 路由里的编号
+  frames([[4, 'https://erp.test/app#/order/2002/edit', true]]);
+  assert.equal(await bg.findFrame(1, 'https://erp.test/app#/order/1001/edit', 200), 4);
+  // 编号不同、又藏着的（别的单子的旧标签页）不用；别的页面不用
+  frames([[5, 'https://erp.test/order/detail/2002', false]]);
+  await assert.rejects(bg.findFrame(3, rec, 200), /找不到 iframe/);
+  frames([[3, 'https://erp.test/order/list', true], [6, 'https://erp.test/goods/detail/1001', true]]);
+  await assert.rejects(bg.findFrame(3, rec, 200), /找不到 iframe/);
+});
+
+test('编号的认法：后台（iframe 定位）和回放引擎（页面地址比较）两份 idSeg 一样', () => {
+  const bgSrc = readFileSync(join(root, 'background.js'), 'utf8');
+  const take = (src) => { const m = src.match(/const idSeg = ([^\n]+);\r?\n/); assert.ok(m, 'idSeg 没找到'); return m[1]; };
+  assert.equal(take(bgSrc), take(runtimeSrc));
+  const idSeg = vm.runInNewContext(`(${take(bgSrc)})`);
+  assert.deepEqual(['1001', '9f8e7d6c5b4a', 'ord-20240101-ab12', '12', 'report-2024', 'page-2x', 'detail', 'abcdefghijklmn'].map(idSeg), [true, true, true, false, false, false, false, false]);
+});
+
+test('exporter: 点的是元素里的一小块（part）时，导出的步骤带着它的选择器，描述里写明点的是哪一块；没有 part 的步骤不变', () => {
+  const tab = { selectors: ['div[role=tab]'], tag: 'div', desc: '标签页 "订单"', text: '订单' };
+  const step = (id, type, extra) => ({ kind: 'step', id, ts: 5, type, url: nav.url, target: tab, ...extra });
+  const part = { selectors: ['i[aria-label="关闭"]', 'i.tab-close', ':scope > i', 7, ''], desc: '"关闭"', other: 1 };
+  const out = E.build([nav, step('s1', 'click', { pos: [0.867, 0.5], part }), step('s2', 'dblclick', { part: { selectors: [':scope > i'] } }), step('s3', 'contextmenu', { part }), step('s4', 'click', { part: { selectors: 'i' } }), step('s5', 'click')], {}, { startUrl: nav.url });
+  const [, s1, s2, s3, s4, s5] = out.bundle.recording.steps;
+  // 只留字符串选择器和名字，别的不带
+  assert.deepEqual(s1.part, { selectors: ['i[aria-label="关闭"]', 'i.tab-close', ':scope > i'], desc: '"关闭"' });
+  assert.deepEqual(s1.pos, [0.867, 0.5]);
+  assert.equal(s1.desc, '点击 标签页 "订单" 里的 "关闭"');
+  // 没有名字的（点的是按钮上的字）：带选择器，描述不变
+  assert.deepEqual(JSON.parse(JSON.stringify(s2.part)), { selectors: [':scope > i'] });
+  assert.equal(s2.desc, '双击 标签页 "订单"');
+  assert.equal(s3.desc, '右键点击 标签页 "订单" 里的 "关闭"');
+  // 格式不对的 part 不带
+  assert.equal(s4.part, undefined);
+  assert.equal(s5.part, undefined);
+  assert.equal(s5.desc, '点击 标签页 "订单"');
+});

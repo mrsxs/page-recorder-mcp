@@ -678,3 +678,96 @@ test('回放上传：页面读完文件马上清空文件框（下次还能选�
   assert.equal(res.ok, false);
   assert.match(res.error, /文件没有设置进上传框/);
 });
+
+// ======================= 点元素里的一小块（标签页上的关闭叉） =======================
+// 标签页：左边标题、右边关闭叉。点到关闭叉是关掉，点到别处是切换
+function tabPage(dom) {
+  const hits = [];
+  const close = dom.h('i', { attrs: { 'aria-label': '关闭' }, className: 'tab-close', rect: { left: 196, top: 108, width: 16, height: 16 } });
+  const title = dom.h('span', { rect: { left: 108, top: 100, width: 80, height: 32 }, text: '订单' });
+  const tab = dom.h('div', { attrs: { role: 'tab' }, rect: { left: 100, top: 100, width: 120, height: 32 }, on: { click(ev) { hits.push(ev.target === close ? '关闭' : '切换'); } } }, title, close);
+  dom.doc.body.append(tab);
+  // 这个位置上最里面的那个元素
+  dom.doc.elementFromPoint = (x, y) => [close, title, tab].find((e) => { const r = e.getBoundingClientRect(); return !e.hidden && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; }) || null;
+  return { tab, title, close, hits };
+}
+async function replayClick(step, { real = true, setup } = {}) {
+  const dom = makeDom();
+  const r = loadRuntime(dom);
+  await r.ready;
+  const { win } = r;
+  const pg = tabPage(dom);
+  if (setup) setup(pg, dom);
+  win.XMLHttpRequest = class {};
+  win.fetch = async () => ({});
+  const points = [];
+  // 真实输入：按坐标点下去，命中这个位置上最里面的元素（右键是 type: click、button: 2）
+  const input = async (a) => { points.push([a.button === 2 ? 'contextmenu' : a.type, Math.round(a.x), Math.round(a.y)]); const h = dom.doc.elementFromPoint(a.x, a.y); if (h) h.dispatchEvent({ type: 'click' }); return { ok: true }; };
+  const full = Object.assign({ desc: '点击 标签页 "订单"', target: { selectors: ['div[role=tab]'], tag: 'div', desc: '标签页 "订单"', text: '订单' } }, step);
+  await win.__pageRecorderRuntime({ startUrl: 'https://app.test/form', apis: [], steps: [full] }, {}, {},
+    { autoRun: false, verbose: false, rewriteRequests: false, netLog: false, highlight: false, stepDelay: 1, findTimeout: 3000, realInput: real }, real ? { input } : {});
+  const res = plain(await win.__PR__.replay({ from: 0 }));
+  return { res, points, hits: pg.hits, warnings: res.warnings || [], focusOnTab: dom.doc.activeElement === pg.tab };
+}
+
+test('回放：录的是点标签页里的关闭叉，回放点的是关闭叉，不是标签页的正中间（真实输入和模拟事件都是）', async () => {
+  const part = { selectors: ['i[aria-label="关闭"]', ':scope > i'], desc: '"关闭"' };
+  for (const type of ['click', 'dblclick', 'contextmenu']) {
+    const a = await replayClick({ type, part, pos: [0.867, 0.5] });
+    assert.equal(a.res.ok, true, a.res.error);
+    assert.deepEqual(a.points, [[type, 204, 116]], '点在关闭叉的正中间');
+    assert.deepEqual(a.hits, ['关闭']);
+    assert.deepEqual(a.warnings, []);
+  }
+  // 没有真实输入（导出的脚本贴在控制台里跑）：模拟事件发给关闭叉
+  const b = await replayClick({ type: 'click', part, pos: [0.867, 0.5] }, { real: false });
+  assert.equal(b.res.ok, true, b.res.error);
+  assert.deepEqual(b.hits, ['关闭']);
+  assert.equal(b.focusOnTab, true, '焦点和真的点下去一样落在标签页上');
+  // 以前录的、没有 part 的步骤：照旧点正中间
+  const c = await replayClick({ type: 'click' });
+  assert.equal(c.res.ok, true, c.res.error);
+  assert.deepEqual(c.points, [['click', 160, 116]]);
+  assert.deepEqual(c.hits, ['切换']);
+});
+
+test('回放：关闭叉的选择器对不上了，按录制时点的位置点并提醒；对得上但还没显示（悬停才出来）的按位置点，不提醒', async () => {
+  // 页面改版，选择器一个都对不上
+  const a = await replayClick({ type: 'click', part: { selectors: ['i[aria-label="删除"]', 'em'], desc: '"删除"' }, pos: [0.867, 0.5] });
+  assert.equal(a.res.ok, true, a.res.error);
+  assert.deepEqual(a.points, [['click', 204, 116]], '标签页宽 120、高 32，位置 [0.867, 0.5] 就是关闭叉那里');
+  assert.deepEqual(a.hits, ['关闭']);
+  assert.equal(a.warnings.length, 1, JSON.stringify(a.warnings));
+  assert.match(a.warnings[0], /没找到录制时点的那一块.*按录制时的位置点/);
+  // 悬停才显示的图标：元素在，只是现在没显示
+  const b = await replayClick({ type: 'click', part: { selectors: ['i[aria-label="关闭"]'] }, pos: [0.867, 0.5] }, { setup: (pg) => { pg.close.hidden = true; } });
+  assert.equal(b.res.ok, true, b.res.error);
+  assert.deepEqual(b.points, [['click', 204, 116]]);
+  assert.deepEqual(b.warnings, []);
+  // 没悬停时宽度是 0 的图标（标签页悬停才撑开关闭叉）：一样按位置点，不提醒
+  const b2 = await replayClick({ type: 'click', part: { selectors: ['i[aria-label="关闭"]'] }, pos: [0.867, 0.5] }, { setup: (pg) => { pg.close.rect = { left: 196, top: 108, width: 0, height: 16 }; } });
+  assert.equal(b2.res.ok, true, b2.res.error);
+  assert.deepEqual(b2.points, [['click', 204, 116]]);
+  assert.deepEqual(b2.warnings, []);
+  // 选择器对上了好几个（分不清是哪个）：不乱点里面的，按位置点
+  const c = await replayClick({ type: 'click', part: { selectors: ['*'] }, pos: [0.867, 0.5] });
+  assert.equal(c.res.ok, true, c.res.error);
+  assert.deepEqual(c.points, [['click', 204, 116]]);
+  // 选择器对不上，录下的位置又被别的东西挡着：和没记位置时一样，在标签页上找个点得到的地方
+  const e = await replayClick({ type: 'click', part: { selectors: ['em'] }, pos: [0.867, 0.5] }, {
+    setup: (pg, dom) => {
+      const under = dom.doc.elementFromPoint;
+      const cover = dom.h('div', { className: 'badge', rect: { left: 190, top: 90, width: 60, height: 60 } });
+      dom.doc.body.append(cover);
+      dom.doc.elementFromPoint = (x, y) => (x >= 190 ? cover : under(x, y));
+    },
+  });
+  assert.equal(e.res.ok, true, e.res.error);
+  assert.deepEqual(e.points, [['click', 160, 116]]);
+  assert.deepEqual(e.hits, ['切换']);
+  // 选择器对不上、也没记位置：点正中间并提醒
+  const d = await replayClick({ type: 'click', part: { selectors: ['em'] } });
+  assert.equal(d.res.ok, true, d.res.error);
+  assert.deepEqual(d.points, [['click', 160, 116]]);
+  assert.match(d.warnings[0], /没找到录制时点的那一块.*点元素正中间/);
+});
