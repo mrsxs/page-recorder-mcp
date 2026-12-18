@@ -272,6 +272,42 @@ API Key 由管理员在中心后台发，每台电脑在任意一个浏览器的
 
 AI 会先看每条的起始页面和步骤，定好顺序后调用 `merge_recordings`，再核对步骤、写接口说明。几段在同一个输入框里输入过时，合并后前面几次的参数名带「_第N次」。
 
+### 流程：多步业务挂成 MCP 工具
+
+录制只能照着录下来的步骤和接口重放。要「先查一个接口、按结果计算、判断要不要往下走、再提交」的业务（比如：查库存成本 → 算售价 → 查重 → 存草稿 → 刊登），写成**流程**：放进 `~/.page-recorder/flows/<名字>/flow.mjs`（或 `flows/<名字>.mjs`），桥接会把它的工具和脚本、接口工具一起列给 AI，说明以「【流程：名字】」开头。
+
+```js
+// ~/.page-recorder/flows/demo/flow.mjs
+export default {
+  name: '示例',
+  tools: [{
+    name: 'demo_price',                      // 小写字母开头，只用小写字母、数字和单个下划线
+    description: '按商品编码查成本并算售价',
+    inputSchema: { type: 'object', properties: { sku: { type: 'string' } }, required: ['sku'] },
+    annotations: { readOnlyHint: true },
+    async run(args, ctx) {
+      ctx.log('查成本');
+      const r = await ctx.call('获取库存', 'searchStockSku', { body: { sku: args.sku } }); // 扩展的原始调用结果，r.data 是接口返回体
+      const cost = Number(r.data.stockData[0].defaultCost);
+      return { sku: args.sku, price: Math.round(cost / 0.4 * 100) / 100 };
+    },
+  }],
+};
+```
+
+- `ctx.call(脚本, 接口, 参数, { timeout })`：调脚本库里的接口，在用户已登录的浏览器里发，返回 `{ ok, status, data, error, … }`（和 `call_api` 不同，套在字符串里的 JSON 不展开）；所有流程的调用排队一个个发。`ctx.list()` 列脚本库，`ctx.importPackage(录制包)` 把流程自带的接口包装进脚本库，`ctx.log(文字)` 记过程（随结果给 AI）。
+- 流程是装在这台电脑上的代码，和装一个 MCP 服务一样可信：只从流程目录加载，不会从中心、共享、局域网或录制包里带进来；流程目录别的用户能写时不加载。改了流程文件，下次列工具时重新加载（它引用的其他文件要等 AI 工具重启 MCP 进程）。目录可用 `PR_FLOWS_DIR` 改。
+- 一个工具最长跑 20 分钟，超时后这次运行再发请求一律拦下。一个流程里有一个工具不合格，整个流程都不挂；流程出错不影响脚本和接口工具。会对外提交的工具，在说明里写清楚「用户确认后才调用」，并标 `destructiveHint: true`。
+- 写流程的完整规范在技能 `skills/page-recorder-flow/SKILL.md`：装了 `page-recorder` 技能的 AI 工具，桥接会把它一起装上、跟着更新。
+
+### 会过期的地址参数
+
+有的网站把登录会话编号放在页面地址里（比如马帮刊登页 `#/…?cKey=…&memcacheKey=…`），接口请求带着同样的值，重新登录后就换了。录制时如果接口字段的值和发出它的页面地址里某个参数一样，直接请求时会改用**当前页面地址**里的值（结果里 `fromPage` 列出换了哪些），不用重录。自动认出的只给和页面同源的接口；自己指定的给同一站点的接口（github.io、vercel.app 这类共用托管域名下按完整主机名算）。值放进请求头、请求体时，这次请求不跟随跳转。录制时打了码的请求头认不出来，调用时可以指定：`call_api` 的 `args` 里加 `"fromPage": { "header.key": "memcacheKey" }`（也可以写 `query.x`、`body.x`）。
+
+### 上传文件
+
+带文件的表单（multipart）录制时录不下文件内容，直接请求时用 `files` 给：`call_api` 的 `args` 里加 `"files": { "file": { "name": "a.jpg", "type": "image/jpeg", "base64": "…" } }`（一个字段多个文件就写数组），其他文本字段照常给。单个文件最大 50MB；让页面自己发的接口不能传文件。
+
 ### REST API
 
 ```bash
@@ -302,6 +338,7 @@ curl -X POST http://127.0.0.1:17321/api/recordings/商品搜索下单/call \
 - 用 `--host` 监听本机以外的地址时必须设置 token，否则服务拒绝启动
 - 端口可以用 `PR_BRIDGE_PORT` 修改，扩展「设置」里的地址要同步修改
 - 脚本在你已登录的浏览器里执行，能做你在页面上能做的一切。请只接入你信任的 AI 工具
+- 流程（`~/.page-recorder/flows/`）是本机代码，只装你信任的；中心、共享、局域网、录制包都带不进流程
 
 ## 目录结构
 

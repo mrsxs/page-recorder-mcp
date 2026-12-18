@@ -19,6 +19,7 @@ const { createShared, syncEnv, shareOn, shareOff } = require('./shared');
 const { createLanServer, lanRequest } = require('./lan');
 const { createUpdater, copyTree, EXTENSION_FILES } = require('./updater');
 const { createReporter, KEY_RE } = require('./report');
+const { createFlows } = require('./flows');
 
 const ROOT = path.resolve(__dirname, '..'); // 扩展本体所在目录（npm 包根目录）
 let VERSION = '0.0.0';
@@ -56,6 +57,7 @@ if (argv[0] === '--help' || argv[0] === '-h') {
                     改用 search_apis 按关键词找接口、call_api 调用（0 = 总是这样）
   --no-auto-update  不自动更新扩展目录和技能                         PR_AUTO_UPDATE=0
 脚本库会同步到 ~/.page-recorder/library/，升级、重装扩展不影响。
+~/.page-recorder/flows/ 里装的流程（<名字>/flow.mjs）会挂成 MCP 工具：多步业务（先查、再算、再提交）写成流程，接口照样经扩展发。目录可用 PR_FLOWS_DIR 改。
 在脚本库里点「共享」的脚本放在 ~/.page-recorder/shared/，这台电脑上连着桥接的其他浏览器资料可以接收、之后跟着同步。
 在扩展弹窗「脚本库 → 局域网」打开开关后，局域网里的另一台电脑可以凭口令读这些共享脚本（端口默认 17322，PR_LAN_PORT 可改）；
 关掉浏览器（开开关的那个）就关。
@@ -2149,6 +2151,13 @@ function writeExport(name, ext, content, via) {
     } catch (e) { if (e.code !== 'EEXIST') throw e; }
   }
 }
+// 流程（bridge/flows.js）：本机装的多步业务，工具和脚本、接口工具一起列给 AI
+const FLOWS = createFlows({
+  dir: process.env.PR_FLOWS_DIR || path.join(STATE_DIR, 'flows'),
+  reserved: (name) => STATIC_TOOLS.some((t) => t.name === name) || dynamicMap.has(name),
+  extCall,
+  log,
+});
 // ctx.via：'stdio' = 本进程的 MCP stdio；'http' = /mcp 接口
 async function callTool(name, args, ctx) {
   args = args || {};
@@ -2214,6 +2223,8 @@ async function callTool(name, args, ctx) {
       return text(await extCall('importPackage', { pkg: args.pkg != null ? parsePkg(args.pkg) : readPkgFile(args.file, ctx.via === 'http' ? path.join(STATE_DIR, 'exports') : null) }, 60000, browser));
     }
     default: {
+      const flow = await FLOWS.call(name, args, { browser });
+      if (flow) return text(flow.log.length ? { result: flow.result, log: flow.log } : { result: flow.result });
       if (!dynamicMap.has(name)) await dynamicTools();
       const info = dynamicMap.get(name);
       if (!info) throw new Error('未知工具：' + name);
@@ -2255,13 +2266,13 @@ async function handleRpc(msg, ctx) {
           protocolVersion: params && MCP_VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : MCP_VERSIONS[0],
           capabilities: { tools: { listChanged: true } },
           serverInfo: { name: 'page-recorder', version: VERSION },
-          instructions: '这些工具用于执行用户在浏览器中录制的网页操作脚本，并调用录制中抓到的接口（在用户自己的浏览器中执行，带登录态）。先用 list_recordings 查看可用脚本（paramHelp 说明每个输入参数怎么填）；脚本库里接口多时不会把每个接口都列成工具，用 search_apis 按关键词找接口，再用 call_api 调用；运行、调用接口的结果里，套在 JSON 字符串里的数据已经展开成对象；结果太大时只返回压缩过的预览和 result_id，用 read_result 按路径 / 字段 / 分页取具体数据（不会再调接口），也可以调用时直接带 result_path、result_fields 只要一部分；需要了解接口细节用 get_recording；如果接口还没有说明，可以分析后用 save_api_docs 写回。多个浏览器资料都连着桥接时，每个脚本带 browser 字段，同名脚本要用 browser 参数指定在哪个浏览器执行。export_package / import_package 用来导出、导入录制包。用户分几条录了一个流程时，用 merge_recordings 按顺序合成一条新脚本。',
+          instructions: '这些工具用于执行用户在浏览器中录制的网页操作脚本，并调用录制中抓到的接口（在用户自己的浏览器中执行，带登录态）。先用 list_recordings 查看可用脚本（paramHelp 说明每个输入参数怎么填）；脚本库里接口多时不会把每个接口都列成工具，用 search_apis 按关键词找接口，再用 call_api 调用；运行、调用接口的结果里，套在 JSON 字符串里的数据已经展开成对象；结果太大时只返回压缩过的预览和 result_id，用 read_result 按路径 / 字段 / 分页取具体数据（不会再调接口），也可以调用时直接带 result_path、result_fields 只要一部分；需要了解接口细节用 get_recording；如果接口还没有说明，可以分析后用 save_api_docs 写回。多个浏览器资料都连着桥接时，每个脚本带 browser 字段，同名脚本要用 browser 参数指定在哪个浏览器执行。export_package / import_package 用来导出、导入录制包。用户分几条录了一个流程时，用 merge_recordings 按顺序合成一条新脚本。说明以【流程：…】开头的工具是本机装的多步业务流程（自己查数据、计算、判断，再经浏览器提交），做对应的事时优先用它，按它的说明来；',
         });
       case 'notifications/initialized':
       case 'notifications/cancelled':
         return null;
       case 'ping': return ok({});
-      case 'tools/list': return ok({ tools: STATIC_TOOLS.concat(await dynamicTools(true)) });
+      case 'tools/list': return ok({ tools: STATIC_TOOLS.concat(await FLOWS.list(), await dynamicTools(true)) });
       case 'tools/call': {
         try {
           return ok(await callTool(params.name, params.arguments, ctx));

@@ -2149,6 +2149,9 @@ function argsToSections(a, args) {
       for (const [kk, vv] of Object.entries(v)) put(sec, `${k}.${kk}`, vv);
     } else out[sec][k] = v;
   };
+  // 让页面自己发时用不上 fromPage（页面自己带当前地址里的值），拿掉再分；文件得由页面上的控件选，传不进去
+  if (Object.hasOwn(args, 'files') && !list.some((t) => t.arg === 'files')) throw new Error('让页面自己发时不能传文件（files），请用直接请求');
+  if (Object.hasOwn(args, 'fromPage') && !list.some((t) => t.arg === 'fromPage')) args = Object.fromEntries(Object.entries(args).filter(([k]) => k !== 'fromPage'));
   const structured = ['path', 'query', 'body', 'headers', 'rawBody'];
   if (Object.keys(args).some((k) => structured.includes(k) && !list.some((t) => t.arg === k))) {
     if (args.headers || args.rawBody !== undefined) throw new Error('让页面自己发时不能改请求头、整个请求体（页面会自己组）');

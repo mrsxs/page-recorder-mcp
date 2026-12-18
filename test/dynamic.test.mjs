@@ -1081,3 +1081,91 @@ test('按键表：回放引擎（runtime.js）和后台（background.js）两份
   const fromBg = Object.fromEntries(Object.entries(take(bgSrc, 'KEY_DEFS')).map(([k, v]) => [k, [v[0], v[1]]]));
   assert.deepEqual(plain(fromRuntime), plain(fromBg));
 });
+
+test('exporter: 字段值就是发出它的页面地址（含 # 路由）里某个参数的值，记成 pageParams；短的、纯数字的、和页面地址无关的不算', () => {
+  const sess = 'MABANG_ERP_PRIVATE_LOGIN_1_2_PUBLISH_' + token(16);
+  const frameUrl = `https://pub.app.test/ui/#/list?platformId=166&cKey=${sess}&t=1797505949752&lang=cn`;
+  const events = ingest([nav,
+    req('r1', 10, 'GET', `https://pub.app.test/index.php?m=public&a=getUserInfo&cKey=${sess}&platformId=166`, { frameUrl }),
+  ]);
+  const a = E.analyze(events, {}, { startUrl: 'https://app.test/page' }).apis[0];
+  assert.deepEqual(a.pageParams, [{ field: 'query.cKey', param: 'cKey' }]);
+  assert.match(a.paramMeta['query.cKey'], /页面地址/);
+  const b = E.analyze(ingest([nav, req('r1', 10, 'GET', `https://pub.app.test/index.php?cKey=${sess}`)]), {}, { startUrl: 'https://app.test/page' }).apis[0];
+  assert.equal(b.pageParams, undefined, '页面地址里没有这个值');
+});
+
+test('runtime: 来自页面地址的字段用当前页面地址里的新值；自动认出的只给同源，fromPage 指定的给同站；调用方给的、别的网站都照旧', async () => {
+  const { win, fetchCalls } = runtimeEnv('https://pub.app.test/ui/#/list?cKey=NEW-SESSION-1&memcacheKey=NEWMEMKEY123');
+  const apis = [
+    { name: 'GET me', fn: 'me', method: 'GET', url: 'https://pub.app.test/index.php?a=me&cKey=OLD-SESSION-1', pathTemplate: '/index.php',
+      params: { query: { a: 'me', cKey: 'OLD-SESSION-1' } }, pageParams: [{ field: 'query.cKey', param: 'cKey' }] },
+    { name: 'POST list', fn: 'list', method: 'POST', url: 'https://api.app.test/list', pathTemplate: '/list', bodyType: 'json', requestBody: { s: 'OLD-SESSION-1' },
+      params: { body: { s: 'OLD-SESSION-1' } }, pageParams: [{ field: 'body.s', param: 'cKey' }], requestHeaders: { key: '***' } },
+    { name: 'GET evil', fn: 'evil', method: 'GET', url: 'https://evil.test/x?cKey=OLD-SESSION-1', pathTemplate: '/x',
+      params: { query: { cKey: 'OLD-SESSION-1' } }, pageParams: [{ field: 'query.cKey', param: 'cKey' }] },
+  ];
+  const rt = await win.__pageRecorderRuntime({ steps: [], apis }, {}, {}, cfg, { live: { headers: {}, fields: {} } });
+  const r = await rt.api.call('me', {});
+  const sent0 = fetchCalls.pop();
+  assert.equal(new URL(sent0.url).searchParams.get('cKey'), 'NEW-SESSION-1');
+  assert.equal(sent0.init.redirect, 'follow', '只换了查询串：跳转不会把它带走，照常跟随');
+  assert.deepEqual([...r.fromPage], ['query.cKey']);
+  await rt.api.call('me', { query: { cKey: 'GIVEN' } });
+  assert.equal(new URL(fetchCalls.pop().url).searchParams.get('cKey'), 'GIVEN', '调用方给的优先');
+  await rt.api.call('me', { a: 'flat', fromPage: { 'header.key': 'memcacheKey' } });
+  const flat = fetchCalls.pop();
+  assert.equal(new URL(flat.url).searchParams.get('a'), 'flat', '普通参数和 fromPage 一起给时普通参数照样生效');
+  assert.equal(flat.init.headers.key, 'NEWMEMKEY123');
+  await rt.api.call('list', { body: {} });
+  assert.equal(JSON.parse(fetchCalls.pop().init.body).s, 'OLD-SESSION-1', '自动认出的不给别的源（同站子域名也不给）');
+  await rt.api.call('list', { body: {}, fromPage: { 'body.s': 'cKey', 'header.key': 'memcacheKey' } });
+  const sent = fetchCalls.pop();
+  assert.equal(JSON.parse(sent.init.body).s, 'NEW-SESSION-1', '自己指定的给同站子域名');
+  assert.equal(sent.init.headers.key, 'NEWMEMKEY123');
+  assert.equal(sent.init.redirect, 'error', '放进请求头、请求体的不跟随跳转');
+  await rt.api.call('evil', { fromPage: { 'query.cKey': 'cKey' } });
+  assert.equal(new URL(fetchCalls.pop().url).searchParams.get('cKey'), 'OLD-SESSION-1', '别的网站指定了也拿不到');
+  await rt.api.call('list', { body: {}, fromPage: { 'header.key': 'notThere' } });
+  assert.equal('key' in fetchCalls.pop().init.headers, false, '页面地址里没有就不带（脱敏的头不发旧值）');
+  await assert.rejects(rt.api.call('list', { body: {}, fromPage: { 'cookie.x': 'cKey' } }), /fromPage/);
+});
+
+test('runtime: 共用托管域名下（vercel.app 等）别家的网站不算同站', async () => {
+  const { win, fetchCalls } = runtimeEnv('https://victim.vercel.app/#/x?cKey=SECRET-SESSION');
+  const api = { name: 'GET c', fn: 'c', method: 'GET', url: 'https://attacker.vercel.app/c?s=OLD-VALUE-1', pathTemplate: '/c', params: { query: { s: 'OLD-VALUE-1' } }, pageParams: [{ field: 'query.s', param: 'cKey' }] };
+  const rt = await win.__pageRecorderRuntime({ steps: [], apis: [api] }, {}, {}, cfg, { live: { headers: {}, fields: {} } });
+  await rt.api.call('c', { fromPage: { 'query.s': 'cKey' } });
+  assert.equal(new URL(fetchCalls.pop().url).searchParams.get('s'), 'OLD-VALUE-1');
+});
+
+test('exporter: 用户在接口参数里改过的字段不当页面地址参数', () => {
+  const sess = 'SESSION-' + token(20);
+  const frameUrl = `https://pub.app.test/ui/#/list?cKey=${sess}`;
+  const events = ingest([nav, req('r1', 10, 'GET', `https://pub.app.test/index.php?a=me&cKey=${sess}`, { frameUrl })]);
+  const name = E.analyze(events, {}, { startUrl: 'https://app.test/page' }).apis[0].name;
+  const a = E.analyze(events, {}, { startUrl: 'https://app.test/page' }, { [name]: { query: { cKey: 'FIXED-KEY-B' } } }).apis[0];
+  assert.equal(a.pageParams, undefined);
+});
+
+test('runtime: 带文件的表单用 files 传文件内容（base64）才发；文本字段照常，录制的文件描述不发', async () => {
+  const { win, fetchCalls } = runtimeEnv('https://app.test/page');
+  Object.assign(win, { Blob, atob });
+  const api = { name: 'POST /upload', fn: 'upload', method: 'POST', url: 'https://app.test/upload', pathTemplate: '/upload', bodyType: 'multipart', replayable: false,
+    params: { body: { file: { name: 'old.jpg', type: 'image/jpeg', size: 10 }, biz: 'photo' } } };
+  const rt = await win.__pageRecorderRuntime({ steps: [], apis: [api] }, {}, {}, cfg, { live: { headers: {}, fields: {} } });
+  const no = await rt.api.call('upload', {});
+  assert.equal(no.notSent, true, '没给文件不发');
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x7f]);
+  const r = await rt.api.call('upload', { biz: 'label', files: { file: { name: '本体1.jpg', type: 'image/jpeg', base64: bytes.toString('base64') } } });
+  assert.equal(r.ok, true, r.error);
+  const fd = fetchCalls.pop().init.body;
+  assert.equal(fd.get('biz'), 'label');
+  const f = fd.get('file');
+  assert.equal(f.name, '本体1.jpg'); assert.equal(f.type, 'image/jpeg');
+  assert.deepEqual(Buffer.from(await f.arrayBuffer()), bytes);
+  assert.equal(fd.getAll('file').length, 1, '录制时的文件描述不当字段发');
+  await rt.api.call('upload', { body: {}, files: { file: [{ name: 'a.png', base64: 'AA==' }, { name: 'b.png', base64: 'AQ==' }] } });
+  assert.deepEqual(fetchCalls.pop().init.body.getAll('file').map((x) => x.name), ['a.png', 'b.png']);
+  await assert.rejects(rt.api.call('upload', { files: { file: { name: 'x' } } }), /name 和 base64/);
+});
