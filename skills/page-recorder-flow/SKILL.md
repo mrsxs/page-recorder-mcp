@@ -46,7 +46,7 @@ export default {
 ```
 
 `ctx`：
-- `ctx.call(脚本名, 接口函数名, 参数, { timeout })` 返回 `{ ok, status, data, error, unknown, fromPage, liveHeaders }`，`data` 是接口返回体；和 `call_api` 不同，套在字符串里的 JSON 不展开，要自己 `JSON.parse`。参数和 `call_api` 的 `args` 一样：`path`、`query`、`body`、`headers`；整个 JSON 请求体写 `rawBody: JSON.stringify(…)`。所有流程的调用排队一个个发。
+- `ctx.call(脚本名, 接口函数名, 参数, { timeout })` 返回 `{ ok, status, data, error, unknown, fromPage, liveHeaders }`，`data` 是接口返回体；和 `call_api` 不同，套在字符串里的 JSON 不展开，要自己 `JSON.parse`。参数和 `call_api` 的 `args` 一样：`path`、`query`、`body`、`headers`；整个 JSON 请求体写 `rawBody: JSON.stringify(…)`；上传文件写 `files: { 字段: { name, type, base64 } }`（多个文件给数组）。所有流程的调用排队一个个发。
 - `ctx.list()` 脚本库列表；`ctx.importPackage(录制包)` 装进脚本库；`ctx.log(文字)` 记过程，随结果给 AI。
 - 一个工具最长跑 20 分钟，超时后 `ctx.signal` 变成 aborted，再调 `ctx.call` 会报错；等待、轮询的循环里检查它。`flow.mjs` 改了，下次列工具时重新加载；它 import 的其他文件要等 AI 工具重启 MCP 进程。
 - 一个工具不合格（名字、缺 `run`、和已有工具重名），整个流程都不挂；原因写在桥接日志 `~/.page-recorder/bridge-17321.log` 里，搜「流程加载失败」。

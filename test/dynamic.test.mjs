@@ -1131,3 +1131,25 @@ test('exporter: 用户在接口参数里改过的字段不当页面地址参数'
   const a = E.analyze(events, {}, { startUrl: 'https://app.test/page' }, { [name]: { query: { cKey: 'FIXED-KEY-B' } } }).apis[0];
   assert.equal(a.pageParams, undefined);
 });
+
+test('runtime: 带文件的表单用 files 传文件内容（base64）才发；文本字段照常，录制的文件描述不发', async () => {
+  const { win, fetchCalls } = runtimeEnv('https://app.test/page');
+  Object.assign(win, { Blob, atob });
+  const api = { name: 'POST /upload', fn: 'upload', method: 'POST', url: 'https://app.test/upload', pathTemplate: '/upload', bodyType: 'multipart', replayable: false,
+    params: { body: { file: { name: 'old.jpg', type: 'image/jpeg', size: 10 }, biz: 'photo' } } };
+  const rt = await win.__pageRecorderRuntime({ steps: [], apis: [api] }, {}, {}, cfg, { live: { headers: {}, fields: {} } });
+  const no = await rt.api.call('upload', {});
+  assert.equal(no.notSent, true, '没给文件不发');
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x7f]);
+  const r = await rt.api.call('upload', { biz: 'label', files: { file: { name: '本体1.jpg', type: 'image/jpeg', base64: bytes.toString('base64') } } });
+  assert.equal(r.ok, true, r.error);
+  const fd = fetchCalls.pop().init.body;
+  assert.equal(fd.get('biz'), 'label');
+  const f = fd.get('file');
+  assert.equal(f.name, '本体1.jpg'); assert.equal(f.type, 'image/jpeg');
+  assert.deepEqual(Buffer.from(await f.arrayBuffer()), bytes);
+  assert.equal(fd.getAll('file').length, 1, '录制时的文件描述不当字段发');
+  await rt.api.call('upload', { body: {}, files: { file: [{ name: 'a.png', base64: 'AA==' }, { name: 'b.png', base64: 'AQ==' }] } });
+  assert.deepEqual(fetchCalls.pop().init.body.getAll('file').map((x) => x.name), ['a.png', 'b.png']);
+  await assert.rejects(rt.api.call('upload', { files: { file: { name: 'x' } } }), /name 和 base64/);
+});
