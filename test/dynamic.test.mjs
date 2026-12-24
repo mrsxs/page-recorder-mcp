@@ -429,6 +429,10 @@ test('background: 只让页面自己发——重做发出接口的那一步，�
   assert.equal(r.trigger.step, 3);
   assert.deepEqual(JSON.parse(JSON.stringify(r.data)), { success: true, result: [1] });
 
+  // 桥接总会带 88 秒的截止时刻：重做一步仍然最多 55 秒，留出收尾时间，免得桥接先报超时
+  let until = 0; bg.runUi = async (item, only, opts) => { until = opts.deadline - Date.now(); return { ok: true, completed: 3, responses: [] }; };
+  await bg.triggerApi({ id: 'x' }, b, a, { pageNumber: 2 }, { deadline: Date.now() + 88000 }); assert.ok(until > 50000 && until <= 55000, String(until));
+  await bg.triggerApi({ id: 'x' }, b, a, { pageNumber: 2 }, { deadline: Date.now() + 20000 }); assert.ok(until > 15000 && until <= 20000, String(until));
   bg.runUi = async () => ({ ok: true, completed: 3, responses: [{ step: 1, api: a.name, status: 200, data: { success: true } }] });
   const other = await bg.triggerApi({ id: 'x' }, b, a, { pageNumber: 2 }, {});
   assert.equal(other.unknown, true, '不是这一步等到的返回（页面初始化时发的）不算这次的结果');

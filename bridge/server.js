@@ -619,7 +619,14 @@ async function extCall(method, params, timeoutMs, browser, waitMs) {
     throw new Error('浏览器扩展未连接。请确认：1) Chrome 已打开并安装了 Page Recorder 扩展；2) 扩展设置中开启了“连接本地桥接服务”，地址为 ws://127.0.0.1:' + PORT + '/ext');
   }
   if (method === 'list') return listAll(params, timeoutMs, browser);
-  return callConn(await pickConn(method, params, browser), method, params, timeoutMs);
+  const conn = await pickConn(method, params, browser);
+  // 接口调用的截止时刻告诉扩展（同一台电脑，时钟一样），比这边早一点：这边报了超时，扩展就不能再把请求发出去（调用方会以为没发、再做一遍）
+  if (method === 'call' && params) {
+    const deadline = Math.min(Number(params.deadline) || Infinity, Math.round(Date.now() + timeoutMs - Math.min(2000, timeoutMs * 0.1)));
+    if (deadline <= Date.now()) return { ok: false, notSent: true, error: '等浏览器扩展连上时已经过了截止时间，没有发送' };
+    params = Object.assign({}, params, { deadline });
+  }
+  return callConn(conn, method, params, timeoutMs);
 }
 // 监听 0.0.0.0 / :: 时转发也走本机回环地址（Host 头校验只认本机地址）
 const WILDCARD = /^(0\.0\.0\.0|::|\[::\])$/.test(HOST);
@@ -1348,7 +1355,7 @@ const STATIC_TOOLS = [
       properties: {
         recording: { type: 'string', description: '脚本 id 或名称' },
         api: { type: 'string', description: '接口函数名(fn)或接口名，如 searchProducts 或 "GET /api/search"' },
-        args: { type: 'object', description: '接口参数', additionalProperties: true },
+        args: { type: 'object', description: '接口参数，都放在这里面。值要从页面地址里取的（会话编号这类），用 fromPage 指明，如 {"fromPage": {"header.key": "memcacheKey"}}', additionalProperties: true },
         browser: BROWSER_PARAM,
         ...RESULT_PROPS,
       },
@@ -2198,6 +2205,19 @@ const FLOWS = createFlows({
   extCall,
   log,
 });
+// call_api 的接口参数。AI 常把 fromPage、接口参数写在 args 外面：fromPage 照样生效，别的不认识就报错，不悄悄丢掉（丢了请求会缺头、用录制值发）
+function callApiArgs(args) {
+  const known = STATIC_TOOLS.find((t) => t.name === 'call_api').inputSchema.properties;
+  const extra = Object.keys(args).filter((k) => k !== 'fromPage' && !Object.hasOwn(known, k));
+  if (extra.length) throw new Error(`call_api 没有参数 ${extra.join('、')}，没有调用。接口自己的参数要放在 args 里面，如 {"recording": …, "api": …, "args": {"${extra[0]}": …}}`);
+  const inner = args.args || {};
+  if (args.fromPage === undefined) return inner;
+  const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!isMap(inner) || !isMap(args.fromPage) || (inner.fromPage !== undefined && !isMap(inner.fromPage))) throw new Error('call_api 的 args、fromPage 都要写成对象，没有调用。fromPage 如 {"header.key": "memcacheKey"}');
+  const flat = (v) => JSON.stringify(isMap(v) ? Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)) : v);
+  if (inner.fromPage !== undefined && flat(inner.fromPage) !== flat(args.fromPage)) throw new Error('call_api 的 fromPage 在 args 里面和外面各写了一份，而且不一样，没有调用。只留 args 里面的那份');
+  return { ...inner, fromPage: args.fromPage };
+}
 // ctx.via：'stdio' = 本进程的 MCP stdio；'http' = /mcp 接口
 async function callTool(name, args, ctx) {
   args = args || {};
@@ -2222,7 +2242,7 @@ async function callTool(name, args, ctx) {
       const wait = given ? timeout + 30000 : await autoRunWait(args.recording, browser);
       return aiResult(await extCall('run', { source: 'ai', recording: args.recording, params: args.params, apiParams: args.api_params, mode: args.mode, keepTab: args.keep_tab, newTab: !!args.new_tab, fresh: !!args.fresh, active: !!args.visible, startUrl: args.start_url, timeout, timeoutAuto: !given }, wait, browser), args);
     }
-    case 'call_api': return callResult(await extCall('call', { source: 'ai', recording: args.recording, api: args.api, args: args.args || {} }, 90000, browser), args);
+    case 'call_api': return callResult(await extCall('call', { source: 'ai', recording: args.recording, api: args.api, args: callApiArgs(args) }, 90000, browser), args);
     case 'read_result': {
       const entry = savedResult(args.result_id);
       if (!entry) throw new Error(`result_id ${args.result_id || '（没给）'} 已经不在了：只留最近 ${RESULT_KEEP} 次、30 分钟内的结果，MCP 进程重启后清空（有的 AI 工具每条消息都重启一次，上一条消息的结果读不到）。请重新调用并直接带 result_path / result_fields 取要的部分；get_recording 也一样，如 result_path="apis[3]"`);
