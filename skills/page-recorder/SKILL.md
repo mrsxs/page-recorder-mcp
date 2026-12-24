@@ -50,6 +50,7 @@ description: 用 page-recorder（mcp__page-recorder__* 工具）的录制脚本�
 
 | 结果 | 含义 | 下一步 |
 |---|---|---|
+| `needLogin: true` | 浏览器里真的掉了登录：扩展已经新开一页试过，还是没登录。请求没有发出 | 请用户在浏览器里登录后再试，不要反复调，也不用回放页面 |
 | `unknown: true`，或 5xx / 408 / 429 | 结果未知，服务端可能已经处理 | 先查询确认结果。查询类接口可以稍后重试，提交类接口确认没生效后才重发 |
 | `reason: "page_generated_fields_required"`，或 `via: "page"` 失败 | 要页面现算反爬串，只重做一步没拿到 | 照 `next` 调 `run_recording`（`mode: "ui"`）；`next.note` 说改写也被拒时，改用 `params` 改页面上的控件 |
 | `notSent: true` | 请求没发出 | 按 `error` 补参数，或走下面的「让页面自己发」 |

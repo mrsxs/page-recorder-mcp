@@ -294,6 +294,29 @@ test('导入录制包：没设 token 时，转发来的请求带本机口令才�
   }
 });
 
+test('流程带来的截止时刻：等扩展连上时已经过了就不派发', async () => {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const p = spawn(process.execPath, [server, '--port', String(port)], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let ext;
+  try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('启动超时')), 10000);
+      p.stderr.on('data', (d) => { if (String(d).includes('已启动')) { clearTimeout(t); resolve(); } });
+    });
+    const { secret } = JSON.parse(readFileSync(join(process.env.PR_BRIDGE_DIR, `bridge-${port}.json`), 'utf8'));
+    const call = async (deadline) => (await (await fetch(`http://127.0.0.1:${port}/api/ext`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-page-recorder-secret': secret }, body: JSON.stringify({ method: 'call', params: { recording: 'r', api: 'a', args: {}, deadline }, timeout: 5000, wait: 8000 }) })).json());
+    const late = call(Date.now() + 300); // 扩展 600 毫秒后才连上
+    await sleep(600);
+    ext = fakeExt(port);
+    const r = await late;
+    assert.equal(r.data.notSent, true, JSON.stringify(r));
+    assert.match(r.data.error, /截止时间，没有发送/);
+  } finally {
+    if (ext) ext.destroy();
+    p.kill();
+  }
+});
+
 test('监听非本机地址但没设 token 时拒绝启动', () => {
   const r = spawnSync(process.execPath, [server, '--host', '0.0.0.0', '--port', '0'], { encoding: 'utf8', timeout: 5000 });
   assert.equal(r.status, 2, r.stderr);

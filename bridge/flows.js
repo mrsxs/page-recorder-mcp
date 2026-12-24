@@ -143,10 +143,14 @@ function createFlows({ dir, reserved, extCall, log, runTimeoutMs = RUN_TIMEOUT_M
     const browser = (opts && opts.browser) || '';
     // 超时后这次运行作废：流程代码可能还在跑，但它之后发的请求一律不发（免得超时后又提交一次）
     const ac = new AbortController();
+    const endAt = Date.now() + runTimeoutMs;
+    // 单次调用最多等到流程自己的截止时间：流程超时停了，已经派出去、还没发的请求也不能再发
+    // （截止时刻也原样传过去：桥接可能先等扩展连上，等完再按时长算就推后了）
+    const budget = (ms) => Math.max(1, Math.min(ms, endAt - Date.now()));
     const live = (fn) => () => { if (ac.signal.aborted) throw new Error('这次流程已超时停止，不再发请求'); return fn(); };
     const guard = (fn) => { if (ac.signal.aborted) return Promise.reject(new Error('这次流程已超时停止，不再发请求')); return queued(live(fn)); };
     const ctx = Object.freeze({
-      call: (recording, api, a, o) => guard(() => extCall('call', { source: 'ai', recording, api, args: a || {} }, (o && o.timeout) || 90000, (o && o.browser) || browser)),
+      call: (recording, api, a, o) => guard(() => extCall('call', { source: 'ai', recording, api, args: a || {}, deadline: endAt }, budget((o && o.timeout) || 90000), (o && o.browser) || browser)),
       list: () => guard(() => extCall('list', {}, 60000, browser)),
       importPackage: (pkg) => guard(() => extCall('importPackage', { pkg }, 60000, browser)),
       log: (s) => { if (lines.length < MAX_LOG) lines.push(String(s).slice(0, 1000)); },

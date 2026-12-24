@@ -1195,20 +1195,23 @@ async function findFrame(tabId, url, timeout) {
     await sleep(400);
   }
 }
-const navigatingTabs = new Set(); // 正在被 callApi 切换地址的复用标签页，导航完成前不让其他调用选中
+const retryTabs = new Set(); // 旧页登录过期、换页重试时临时开的标签页：成功前不让其他调用选中
+const staleFrames = new Map(); // 标签页 → 登录已过期的那个页面（或 iframe）的地址
 async function findOriginFrame(origin, siteOrigin) {
   // 正在回放或正在导航的标签页不用：在里面初始化接口调用会覆盖回放用的运行时
-  const tabs = (await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })).filter((t) => !runningTabs.has(t.id) && !navigatingTabs.has(t.id));
-  const own = tabs.find((t) => t.url && t.url.startsWith(origin + '/'));
+  // 重试时临时开的（不成就关掉）、已经知道登录过期的（地址变了再算）、被浏览器休眠的（要刷新才能用）也不用
+  const tabs = (await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] })).filter((t) => !runningTabs.has(t.id) && !retryTabs.has(t.id) && !t.discarded && t.status !== 'unloaded');
+  const own = tabs.find((t) => t.url && t.url.startsWith(origin + '/') && staleFrames.get(t.id) !== t.url);
   if (own) return { tabId: own.id, frameId: 0 };
   for (const t of tabs.filter((x) => siteOrigin && x.url && x.url.startsWith(siteOrigin + '/'))) {
-    const f = (await listFrames(t.id)).find((x) => x.url.startsWith(origin + '/'));
+    const f = (await listFrames(t.id)).find((x) => x.url.startsWith(origin + '/') && staleFrames.get(t.id) !== x.url);
     if (f) return { tabId: t.id, frameId: f.frameId };
   }
   return null;
 }
 async function pageCall(rec, params, apiParams, config, api, args, live) {
   try {
+    if (config.origin && location.origin !== config.origin) return { ok: false, rejected: true, notSent: true, error: `页面跳到了 ${location.origin}，没有发送` };
     const runtime = await window.__pageRecorderRuntime(rec, params, apiParams, {
       ...config, expose: false, autoRun: false, verbose: false, rewriteRequests: false, netLog: false,
     }, { live });
@@ -1262,7 +1265,8 @@ async function ourTabs() {
 }
 // key：run:<录制> 或 call:<源>；url：要去的页面。先找这个 key 记下的，再找扩展在同一站点开过的其他标签页
 // why：没找到能复用的标签页时写上原因（回放结果里给出来，排查为什么每次都新开标签页）
-async function reusedTab(key, url, why) {
+// callOnly：只在里面发请求、不动页面的（接口调用）。回放要操作、跳转页面，用户接手了的不能拿来用
+async function reusedTab(key, url, why, callOnly) {
   const all = await ourTabs();
   const site = siteOf(url);
   const list = [all[key], ...Object.entries(all).filter(([k, x]) => k !== key && x && x.site === site).map(([, x]) => x)].filter(Boolean);
@@ -1284,22 +1288,57 @@ async function reusedTab(key, url, why) {
     if (!t) { deadIds.add(x.tabId); note('上次留着的标签页已经关了'); continue; }
     const at = siteOf(t.url || t.pendingUrl || '');
     if (at !== site) { note(`上次留着的标签页现在在 ${at || '空白页'}，不是 ${site}`); continue; }
-    if (runningTabs.has(t.id) || navigatingTabs.has(t.id)) { note('上次留着的标签页还在回放或跳转（上一次调用可能还没结束）'); continue; }
+    if (runningTabs.has(t.id)) { note('上次留着的标签页还在回放或跳转（上一次调用可能还没结束）'); continue; }
+    if (!callOnly && Object.values(all).some((y) => y && y.tabId === t.id && takenOver(t, y))) { note('上次留着的标签页后来被切到了别的页面，可能正在用，没动它'); continue; }
+    if (t.discarded || t.status === 'unloaded') {
+      if (callOnly) { note('上次留着的标签页被浏览器休眠了'); continue; }
+      await chrome.tabs.reload(t.id).catch(() => {});
+    }
     await pruneDead();
-    if (t.discarded || t.status === 'unloaded') await chrome.tabs.reload(t.id).catch(() => {});
     if (why) why.reason = ''; // 前面不能用的候选留下的原因不算
     return t;
   }
   await pruneDead();
   return null;
 }
-async function rememberTab(key, tabId, url) {
+// 留着的标签页被用户接手了：扩展放下它（刚开好、上次回放完，at / left）之后用户点开过它或者正开着，而且已经不在当时那个页面上。
+// 只是点开看一眼、页面没换的不算；没人碰、页面自己跳走的也不算。标过一次就一直算（user），直到回放重新用它
+function takenOver(t, x) {
+  if (x.user) return true;
+  return !!x.at && !!t.url && PR_EXPORTER.pageKey(t.url) !== PR_EXPORTER.pageKey(x.at) && (!!t.active || (t.lastAccessed || 0) > (x.left || 0));
+}
+// 回放完放下标签页：记下停在哪一页。提交后页面常会自己再跳一下，过几秒再记一次——这中间用户点开了它、或者它正开着，就分不清是谁换的页面，不再记
+async function releaseTab(key, tabId, url) {
+  await rememberTab(key, tabId, url, true).catch(() => {});
+  const at = Date.now();
+  setTimeout(async () => {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    if (t && !t.active && !((t.lastAccessed || 0) > at) && !runningTabs.has(tabId)) await rememberTab(key, tabId, url, true).catch(() => {});
+  }, 3000);
+}
+// 地址里写着登录的算登录页（只是跳到别的子域名的不算，可能是正常的应用页）
+function atLogin(url) {
+  try {
+    const u = new URL(url);
+    return /(^|[/._=&?#-])(login|log-in|signin|sign-in|passport|sso|cas)([/._=&?#-]|$)/i.test(u.hostname + u.pathname + u.search + u.hash);
+  } catch (e) { return false; }
+}
+// replayed：回放用的，页面是回放自己换的，从现在这一页重新算。接口调用只在页面里发请求，不改 at / left（改了就认不出用户在那之前点开过）
+async function rememberTab(key, tabId, url, replayed) {
   // 留着复用的标签页不让浏览器在后台丢弃（丢弃后每次调用都要重新加载整页）
   chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
   await withLock('ourTabs', async () => {
     const all = await ourTabs();
-    all[key] = { tabId, site: siteOf(url), ts: Date.now() };
-    const keys = Object.keys(all).sort((a, b) => all[b].ts - all[a].ts);
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    const same = Object.values(all).filter((x) => x && x.tabId === tabId);
+    const was = replayed ? null : same.find((x) => x.at);
+    const here = t && /^https?:/.test(t.url || '') ? t.url : ''; // 刚新开的还没有地址，调用完再记
+    const now = was ? { at: was.at, left: was.left, user: (!!t && same.some((x) => takenOver(t, x))) || undefined }
+      : { at: here, left: here ? Date.now() : 0, user: undefined };
+    now.ts = Date.now();
+    for (const x of same) Object.assign(x, now);
+    all[key] = Object.assign({ tabId, site: siteOf(url) }, now);
+    const keys = Object.keys(all).sort((a, b) => ((all[b] || {}).ts || 0) - ((all[a] || {}).ts || 0));
     for (const k of keys.slice(100)) delete all[k];
     try { await chrome.storage.local.set({ ourTabs: all }); } catch (e) { /* ignore */ }
   });
@@ -1437,6 +1476,9 @@ async function runApiMode(item, b, apis, opts) {
       out.rejected = !!r.rejected || !!r.notSent || (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429);
       if (out.rejected && !PR_EXPORTER.canFallback(a.method, r)) out.writeRejected = true;
       if (r.unknown) out.unknown = true;
+      if (r.needLogin) out.needLogin = true;
+      // 只是没登录（401/403 除外，那可能是缺签名头）：登录好就能直接请求，不记成“这条脚本不能直接请求”
+      if (r.retried || (r.authFailed && r.status !== 401 && r.status !== 403)) out.loginLost = true;
       break; // 一个失败就停，后面的不再发
     } catch (e) {
       out.ok = false;
@@ -1534,12 +1576,13 @@ async function runRecording(item, opts) {
       // 直接请求被服务端明确拒绝（缺签名、登录态要页面现算等）或根本没发出去，而且这次没有任何接口已经成功：
       // 改成回放页面操作，让页面自己发请求、只改参数。已经有接口成功、失败原因不确定（超时、5xx）、
       // 或者写接口返回了业务错误时不回退，免得把已经生效的提交再做一遍
-      if (r.ok || !b.recording.steps.length || !r.rejected || r.succeeded) return r;
+      // 新开一页也没登录的，回放页面操作一样没登录，也不记成“这条脚本不能直接请求”
+      if (r.ok || !b.recording.steps.length || !r.rejected || r.succeeded || r.needLogin) return r;
       if (r.writeRejected) {
         r.warnings = (r.warnings || []).concat('这是写接口，返回失败时说不准有没有生效，没有自动再发一次。确认没生效后再用 mode: "ui" 重试');
         return r;
       }
-      await markDirectRejected(item, r.error);
+      if (!r.loginLost) await markDirectRejected(item, r.error);
       const ui = await runRecording(item, Object.assign({}, opts, { mode: 'ui', fallbackFrom: 'api' }));
       ui.fallback = { from: 'api', reason: r.error || '直接请求失败' };
       return ui;
@@ -1582,7 +1625,7 @@ async function runUi(item, b, opts, calibrateNames, required) {
     let old = reuse ? await reusedTab('run:' + item.id, b.recording.startUrl, why) : null;
     for (let k = 0; old && callingTabs.has(old.id) && k < 50; k++) await sleep(100);
     if (old) { old = await chrome.tabs.get(old.id).catch(() => null); if (!old) why.reason = '上次留着的标签页刚被关掉了'; }
-    if (old && (runningTabs.has(old.id) || callingTabs.has(old.id) || navigatingTabs.has(old.id))) { old = null; why.reason = '上次留着的标签页正在回放或调用接口'; } // 拿到后同步复查再占用
+    if (old && (runningTabs.has(old.id) || callingTabs.has(old.id))) { old = null; why.reason = '上次留着的标签页正在回放或调用接口'; } // 拿到后同步复查再占用
     if (old) {
       runningTabs.add(old.id);
       locked = old.id;
@@ -1607,7 +1650,7 @@ async function runUi(item, b, opts, calibrateNames, required) {
       }
       if (opts.active) await chrome.tabs.update(old.id, { active: true });
       picked = { tabId: old.id, created: false };
-      await rememberTab('run:' + item.id, old.id, b.recording.startUrl);
+      await rememberTab('run:' + item.id, old.id, b.recording.startUrl, true);
     } else {
       // 先开空白页、打开抓包，再跳到起始页面：页面一加载发的请求也能抓到（要先去来源页找链接时也先开空白页）
       const blank = (capture || !!sourceOf(item, b, start)) && !opts.tabId;
@@ -1800,6 +1843,9 @@ async function runUi(item, b, opts, calibrateNames, required) {
     runningTabs.delete(tabId);
     for (const k of [...activeRuns]) if (k.startsWith(runId + '.')) { activeRuns.delete(k); replayProgress.delete(k); }
     if (created && !keep) chrome.tabs.remove(tabId).catch(() => {});
+    else if (reuse) {
+      await releaseTab('run:' + item.id, tabId, b.recording.startUrl);
+    }
     // 这次回放新开的标签页：抓完了就关掉（keepTab 时留着）。回放跑在用户指定的标签页里时，只关回放用到的
     // （用户自己在那一页点开的不动）
     replayKids.delete(runId);
@@ -1928,7 +1974,7 @@ async function liveUrlOf(url) {
   // 扩展自己留着复用的标签页不算（上面可能还是录制时的旧参数）；只认用户自己开着、地址里带着这类参数的
   // （不带的和去掉参数打开一样，还会挡掉后面去来源页找链接）
   const ours = new Set(Object.values(await ourTabs()).map((x) => x && x.tabId));
-  const open = tabs.find((t) => t.url && !t.incognito && !ours.has(t.id) && PR_EXPORTER.hasDynamic(t.url) && PR_EXPORTER.pageKey(t.url) === key);
+  const open = tabs.find((t) => t.url && !t.incognito && !ours.has(t.id) && !retryTabs.has(t.id) && PR_EXPORTER.hasDynamic(t.url) && PR_EXPORTER.pageKey(t.url) === key);
   if (open) return { url: open.url, adjusted: 'open-tab', removed };
   return { url: stripped, adjusted: 'stripped', removed };
 }
@@ -1937,6 +1983,7 @@ const START_HOW = {
   'open-tab': '用了开着的同一页面现在的地址',
   'source-link': '从录制时的来源页上找到指向这个页面的链接，用它现在的地址打开',
   stripped: '去掉了会过期的参数再打开',
+  'start-page': '录制时的主页面地址里带着过期的登录会话，改从录制的起始页打开',
 };
 // 调用时传的起始页面新地址（start_url）：只认 http(s)、和要打开的页面是同一页面的（去掉会过期的参数后一致），不能拿来打开别的页面
 function webUrl(url) {
@@ -2081,8 +2128,22 @@ async function runSegment(tabId, runId, b, params, apiParams, config, seg, opene
   }
   throw new Error(`第 ${seg.from + 1}～${seg.to} 步执行未完成：${(lastErr && lastErr.message) || '超时'}`);
 }
+// 单页应用的同一个路由：源、路径、# 后面的路由（#/list）都一样，不比参数
+function sameRoute(a, b) {
+  try {
+    const x = new URL(a);
+    const y = new URL(b);
+    const route = (u) => u.hash.split('?')[0];
+    return x.origin === y.origin && x.pathname === y.pathname && route(x).startsWith('#/') && route(x) === route(y);
+  } catch (e) { return false; }
+}
+const freshTabs = new Map(); // 接口所在的源 → 因为旧页登录过期新开的那页 { tabId, findFrame, url }
+const opening = new Map(); // 正在第一次打开页面的源 → { page, done: 打开好了是 null，没成是 { error, login } }
+const switching = new Map(); // 正在换页重试的源 → 几个调用在排
+const freshFailed = new Map(); // 接口所在的源 → 最近一次新开一页也没成：{ at, error（不是没登录、是没等到 iframe 的才有） }
 async function callApi(item, api, args, opts) {
   opts = opts || {};
+  const began = Date.now();
   const b = buildItem(item).bundle;
   const a = byName(b.recording.apis, String(api == null ? '' : api), (x) => [x.name, x.fn], '接口', (x) => !PR_EXPORTER.sideEffectApi(x.name));
   if (!a) throw new Error(`「${b.name}」中没有接口 ${api}。可用：${b.recording.apis.map((x) => x.fn + ' (' + x.name + ')').join(', ')}`);
@@ -2102,8 +2163,23 @@ async function callApi(item, api, args, opts) {
   // 直接打开录制时的 iframe 地址多半已经过期），再在里面找这个 iframe；地址带会过期的参数时见 liveUrlOf
   // 主页面地址来自录制数据（导入的录制包不可信）：只认 http(s)、和录制的起始页面或接口页面同一站点的
   const hostUrl = typeof a.hostUrl === 'string' && /^https?:\/\//i.test(a.hostUrl) && [siteOf(ctxUrl), siteOf(b.recording.startUrl)].includes(siteOf(a.hostUrl)) ? a.hostUrl : null;
+  // 主页面地址里藏着录制时的登录会话（马帮 goPublish 的 base64 参数）：打开就是过期的页面，改开录制的起始页
+  const page = hostUrl || ctxUrl;
+  const start = b.recording.startUrl;
+  // 接口页面本身就是顶层页的，起始页得在同一个源上才能换（在别的源里发就成了跨域请求）
+  // （起始页也藏着会话的照样换：主页面地址入库时打过码，起始页留着原地址，当天重放还能用）
+  const swapped = PR_EXPORTER.encodedSession(page) && webUrl(start) && (hostUrl ? siteOf(start) === siteOf(page) : start.startsWith(ctx + '/'));
+  const toOpen = swapped ? start : page;
+  // 打开的是主页面，要在里面找 iframe（起始页自己就在接口的源上时不用找）
+  const findFrame = !!hostUrl && !(swapped && start.startsWith(ctx + '/'));
   let opened = null;
-  const openUrl = async () => opened || (opened = givenStart(opts.startUrl, hostUrl || ctxUrl) || await liveUrlOf(hostUrl || ctxUrl));
+  const given = givenStart(opts.startUrl, page) || (swapped ? givenStart(opts.startUrl, toOpen) : null);
+  const openUrl = async () => opened || (opened = given || Object.assign(await liveUrlOf(toOpen), swapped && !PR_EXPORTER.encodedSession(start) ? { adjusted: 'start-page' } : {}));
+  const url = given ? given.url : PR_EXPORTER.stripDynamic(toOpen).url;
+  // 打开的地址自己就藏着录制时的登录会话：没登录多半是它过期了，重新登录也换不掉，不能只叫用户去登录
+  const needLogin = (r, why) => Object.assign(r, PR_EXPORTER.encodedSession(url)
+    ? { error: `${r.error}。${why}：起始页地址里带着录制时的登录会话，多半已经过期，重新登录也换不掉。请先在浏览器里打开这个页面再调，或者从站点首页开始重新录一遍` }
+    : { needLogin: true, error: `${r.error}。${why}，请在浏览器里登录后再试` });
   const deadline = opts.deadline || Date.now() + (opts.timeout || 90000);
   // 默认复用：先找上次为这个页面源开的接口调用标签页，再找其他开着的页面（包括 iframe）；都没有才新开一个并留着。
   // reuseTab: false 时用全新标签页，默认用完关掉（keepTab: true 保留）
@@ -2114,46 +2190,62 @@ async function callApi(item, api, args, opts) {
     const f = (await listFrames(opts.tabId)).find((x) => x.url.startsWith(ctx + '/'));
     target = { tabId: opts.tabId, frameId: f ? f.frameId : 0 };
   } else if (reuse) {
-    // 扩展开过的同站点标签页：页面（或其中某个 iframe）就在这个源上直接用；跳到同站别的子域名了就把它带回来
-    const kept = await reusedTab('call:' + ctx, ctxUrl);
-    // 先同步检查并占用（回放会等占用结束），再去看框架、导航
-    if (kept && !callingTabs.has(kept.id) && !runningTabs.has(kept.id) && !navigatingTabs.has(kept.id)) {
-      callBegin(kept.id);
-      let ok = false;
-      try {
-        if (kept.url && kept.url.startsWith(ctx + '/')) { target = { tabId: kept.id, frameId: 0, how: 'kept' }; ok = true; } else {
-          const f = (await listFrames(kept.id)).find((x) => x.url.startsWith(ctx + '/'));
-          if (f) { target = { tabId: kept.id, frameId: f.frameId, how: 'kept-frame' }; ok = true; } else {
-            navigatingTabs.add(kept.id);
-            await chrome.tabs.update(kept.id, { url: (await openUrl()).url });
-            target = { tabId: kept.id, frameId: 0, how: 'kept-navigated', findFrame: !!hostUrl };
-            ok = true;
+    const choose = async () => {
+      // 扩展开过的同站点标签页：页面（或其中某个 iframe）就在这个源上直接用。不在了（用户切到了别的页面）就不碰它，另找或另开一页
+      const kept = await reusedTab('call:' + ctx, ctxUrl, null, true);
+      // 先同步检查并占用（回放会等占用结束），再去看框架
+      if (kept && !callingTabs.has(kept.id) && !runningTabs.has(kept.id)) {
+        callBegin(kept.id);
+        try {
+          if (kept.url && kept.url.startsWith(ctx + '/') && staleFrames.get(kept.id) !== kept.url) target = { tabId: kept.id, frameId: 0, how: 'kept' }; else {
+            const f = (await listFrames(kept.id)).find((x) => x.url.startsWith(ctx + '/') && staleFrames.get(kept.id) !== x.url);
+            if (f) target = { tabId: kept.id, frameId: f.frameId, how: 'kept-frame' };
           }
-        }
-      } finally { if (!ok) { navigatingTabs.delete(kept.id); callEnd(kept.id); } }
-      if (target) target.claimed = true;
+        } finally { if (!target) callEnd(kept.id); }
+        if (target) target.claimed = true;
+      }
+      if (!target) { target = await findOriginFrame(ctx, siteOrigin); if (target) target.how = 'open-page'; }
+    };
+    // 别的调用正在打开页面、或者正在换页（旧页登录过期）：等它好了再选，不各开各的
+    for (let n = 0; n < 50; n++) {
+      const o = opening.get(ctx);
+      const failed = o ? await o.done : null;
+      await choose();
+      if (target) break;
+      // 刚才那次打开的就是这一页、没成：再开一次也一样
+      if (failed && o.page === toOpen && failed.login) return needLogin({ api: a.name, fn: a.fn, ok: false, rejected: true, notSent: true, authFailed: true, error: failed.error }, '刚才打开的页面没登录');
+      if (failed && o.page === toOpen) throw new Error(failed.error);
+      if (switching.has(ctx)) await withLock('fresh:' + ctx, async () => {});
+      else if (!opening.has(ctx)) break; // 到下面占上 opening 之前没有 await
     }
-    if (!target) { target = await findOriginFrame(ctx, siteOrigin); if (target) target.how = 'open-page'; }
   }
   // 选的时候还空着，可能已经被回放占了：同步复查后立刻占用（中间不能有 await）
-  if (target && !target.claimed && (runningTabs.has(target.tabId) || navigatingTabs.has(target.tabId))) {
+  if (target && !target.claimed && (runningTabs.has(target.tabId))) {
     if (opts.tabId) throw new Error('这个标签页正在回放，请等它结束再调用接口');
     target = null;
   }
   let created = false;
+  let openedOk = () => {}; // 新开的页能用了（或没成）：放行在等的调用
   if (target) { if (!target.claimed) callBegin(target.tabId); } else {
-    const t = await pickTab((await openUrl()).url, { ...opts, tabId: undefined, reuseTab: false });
+    if (reuse && keep && !opening.has(ctx)) {
+      const o = { page: toOpen };
+      o.done = new Promise((resolve) => { openedOk = (failed) => { if (opening.get(ctx) === o) opening.delete(ctx); resolve(failed || null); }; });
+      opening.set(ctx, o);
+    }
+    let t;
+    try { t = await pickTab((await openUrl()).url, { ...opts, tabId: undefined, reuseTab: false }); } catch (e) { openedOk({ error: String((e && e.message) || e) }); throw e; }
     created = t.created;
-    target = { tabId: t.tabId, frameId: 0, findFrame: !!hostUrl };
+    target = { tabId: t.tabId, frameId: 0, findFrame };
     callBegin(t.tabId);
     target.how = 'new';
-    if (created && reuse && keep) await rememberTab('call:' + ctx, t.tabId, ctxUrl);
+    if (created && reuse && keep) await rememberTab('call:' + ctx, t.tabId, ctxUrl).catch(() => {}); // 记不下来也往下走，后面还有调用在等
   }
-  const tabId = target.tabId;
   const left = () => deadline - Date.now();
+  // 在选好的页面里发一次。fresh：换页重试的那次（发之前再核对一遍页面没跳到别的网站）；state.sending：已经交给页面去发了
+  const attempt = async (target, fresh, state) => {
+  const tabId = target.tabId;
   try {
     await waitTabComplete(tabId, Math.max(1000, Math.min(30000, left())));
-    navigatingTabs.delete(tabId);
     // 打开的是主页面：等它把 iframe 建出来（iframe 地址里的参数是主页面刚发的）
     if (target.findFrame) {
       const end = Date.now() + Math.max(1000, Math.min(15000, left()));
@@ -2161,45 +2253,158 @@ async function callApi(item, api, args, opts) {
       // 等到和录制时同一页面的那个 iframe（同源的别的框架先出来也不要）；到时间还没有，才退而用同源的子框架
       const want = PR_EXPORTER.pageKey(ctxUrl);
       let frames = [];
+      let last = '';
+      let still = 0; // 地址连着几次没变
+      // 请求要从页面地址里取的参数（会话编号）都在了才算准备好，不在地址还没写全时就拿旧值发
+      // （先调的发放接口也要用，一起算）
+      const chain = [a];
+      for (const x of chain) for (const s of x.sources || []) { const src = b.recording.apis.find((y) => s && y.name === s.api); if (src && !chain.includes(src)) chain.push(src); }
+      const needs = [...chain.flatMap((x) => (x.pageParams || []).map((y) => y && y.param)), ...Object.values((args && args.fromPage) || {})].filter((x) => typeof x === 'string');
+      const ready = (x) => { const q = PR_EXPORTER.pageUrlParams(x.url); return x.ready === 'complete' && needs.every((k) => q[k]); };
       while (!f && Date.now() < end) {
         frames = (await listFrames(tabId)).filter((x) => x.frameId && x.url.startsWith(ctx + '/'));
-        f = frames.find((x) => PR_EXPORTER.pageKey(x.url) === want);
+        f = swapped ? null : frames.find((x) => PR_EXPORTER.pageKey(x.url) === want && ready(x));
+        // 只有一个同源的、已经加载好：路由（#/list）和录制时一样就用，参数不同（会话编号每次都换）不干等到超时；
+        // 从起始页打开的，里面多半不是录制时那一页，等它的地址稳定下来（可能先经过登录中转页）也用它
+        const only = frames.length === 1 ? frames[0].url : '';
+        still = only && only === last ? still + 1 : 0;
+        last = only;
+        if (!f && only && ready(frames[0]) && (swapped ? still >= 3 : sameRoute(only, ctxUrl))) f = frames[0];
         if (!f) await sleep(400);
       }
-      if (!f && frames.length === 1) f = frames[0];
+      if (!f) f = frames.find((x) => PR_EXPORTER.pageKey(x.url) === want) || (frames.length === 1 ? frames[0] : null);
+      if (!f) {
+        const top = await chrome.tabs.get(tabId).catch(() => null);
+        const head = { api: a.name, fn: a.fn, ok: false, rejected: true, notSent: true };
+        if (top && atLogin(top.url)) return { ...head, authFailed: true, error: `打开主页面后跳到了登录页（${PR_EXPORTER.maskUrl(top.url, true)}），没有发送` };
+        if (fresh) return { ...head, error: `新开的页面里没等到 ${ctx} 的 iframe（主页面可能要先点开菜单才会嵌进来），没有发送，请用 run_recording 回放页面操作` };
+      }
       if (!f) throw new Error(`打开主页面后没等到 ${ctx} 的 iframe（主页面可能要先点开菜单才会嵌进来），请用 run_recording 回放页面操作`);
       target.frameId = f.frameId;
     }
+    if (fresh) {
+      const at = target.frameId ? ((await listFrames(tabId)).find((x) => x.frameId === target.frameId) || {}).url : ((await chrome.tabs.get(tabId).catch(() => null)) || {}).url;
+      if (!at) throw new Error('新开的页面读不到地址');
+      if (!at.startsWith(ctx + '/')) return { api: a.name, fn: a.fn, ok: false, rejected: true, notSent: true, authFailed: true, error: `新开的页面跳到了 ${PR_EXPORTER.maskUrl(at, true)}，没有发送` };
+    }
     if (left() <= 0) throw new Error('超时：页面还没准备好');
+    if (!fresh) openedOk();
     // mtop 的站点 SDK 需要 MAIN world。它不接收扩展缓存的鉴权信息。
     const pageSdk = !item.imported && /^\/h5\/[^/]+\/[^/]+\/?$/i.test(new URL(a.url).pathname);
     const world = pageSdk ? 'MAIN' : 'ISOLATED';
     const docId = await injectRuntime(tabId, target.frameId, world);
     if (left() <= 0) throw new Error('超时：页面还没准备好');
-    const config = { ...b.config, callTimeout: left(), imported: !!item.imported };
+    const config = { ...b.config, callTimeout: left(), deadline, origin: fresh || swapped ? ctx : undefined, imported: !!item.imported };
     const live = pageSdk ? undefined : liveForCall(tabId, docId, a.url);
+    if (state) state.sending = true;
     // 页面在调用期间整页跳转时 executeScript 不会返回，所以也按截止时间兜底
     const [r] = await Promise.race([
       chrome.scripting.executeScript({
         target: docId ? { tabId, documentIds: [docId] } : { tabId, frameIds: [target.frameId] }, world, func: pageCall,
         args: [b.recording, Object.assign({}, b.params, opts.params || {}), mergeApiParams(b.apiParams, opts.apiParams), config, a.name, args || {}, live || null],
       }),
-      sleep(left() + 3000).then(() => { throw Object.assign(new Error('超时：接口没有在规定时间内返回（请求可能已经发出）'), { unknown: true }); }),
+      sleep(left() + 500).then(() => { throw Object.assign(new Error('超时：接口没有在规定时间内返回（请求可能已经发出）'), { unknown: true }); }),
     ]);
-    if (target.how === 'kept' || target.how === 'kept-frame' || target.how === 'kept-navigated') await rememberTab('call:' + ctx, tabId, ctxUrl);
+    // 登录过期的不再记回去（别的调用可能已经换好了新页）
+    const lost = r && r.result && r.result.authFailed;
+    const swappedTo = freshTabs.get(ctx);
+    const replaced = !!swappedTo && swappedTo.tabId !== tabId && ((await ourTabs())['call:' + ctx] || {}).tabId === swappedTo.tabId;
+    if (!lost && !replaced && !fresh && (target.how === 'kept' || target.how === 'kept-frame' || (target.how === 'new' && reuse && keep))) await rememberTab('call:' + ctx, tabId, ctxUrl).catch(() => {}); // 请求已经发完，记不下来不能盖掉结果
     const head = { api: a.name, fn: a.fn, tab: Object.assign({ id: tabId, how: target.how }, target.findFrame ? { via: '主页面里的 iframe' } : {}) };
-    if (opened && opened.adjusted && (target.how === 'new' || target.how === 'kept-navigated')) head.page = { how: START_HOW[opened.adjusted], removed: opened.removed };
+    if (opened && opened.adjusted && target.how === 'new') head.page = { how: START_HOW[opened.adjusted], removed: opened.removed };
     if (!r || !r.result || typeof r.result !== 'object') return Object.assign(head, { ok: false, unknown: true, error: '页面里的调用没有返回结果（页面可能跳转或刷新了），请求可能已经发出' });
     const result = r.result;
     const secrets = Object.entries(b.paramInfo || {}).filter(([key, info]) => info.kind === 'secret' && typeof opts.params?.[key] === 'string')
       .map(([key], index) => ({ id: 'result' + index, value: opts.params[key] }));
     const masked = PR_EXPORTER.scrubRequest({ url: result.url, responseBody: { type: 'json', value: result.data } }, secrets, true, true);
+    if (result.ok) {
+      staleFrames.delete(tabId);
+    } else if (result.authFailed && result.notSent) {
+      const at = ((await listFrames(tabId)).find((x) => x.frameId === target.frameId) || {}).url;
+      if (at) staleFrames.set(tabId, at);
+    }
     return { ...head, ...result, url: PR_EXPORTER.maskUrl(masked.url, true), data: PR_EXPORTER.maskDeep(masked.responseBody.value, true) };
   } finally {
-    navigatingTabs.delete(tabId);
     callEnd(tabId);
-    if (created && !keep) chrome.tabs.remove(tabId).catch(() => {});
   }
+  };
+  let out;
+  const first = {};
+  try { out = await attempt(target, false, first); } catch (e) {
+    // 已经交给页面去发了才出错：说不准发没发（页面、框架早就不在的，浏览器会直接说没有这个，那是没发出去）
+    if (first.sending && !/^No (frame|tab|document) with id/i.test((e && e.message) || '')) e.unknown = true;
+    openedOk({ error: String((e && e.message) || e) });
+    throw e;
+  } finally {
+    openedOk(out && out.authFailed && out.notSent ? { login: true, error: out.error } : null);
+    if (created) {
+      // 新开的页没停在接口的源上（跳到了登录页、没有那个 iframe）：下次也用不上，不留着，免得每调一次多一个标签页
+      // （读不到框架的说不准，留着：有的 iframe 一直加载不完）
+      const top = await chrome.tabs.get(target.tabId).catch(() => null);
+      const on = (x) => String((x && x.url) || '').startsWith(ctx + '/');
+      const frames = keep && !on(top) ? await listFrames(target.tabId) : [];
+      const usable = keep && (on(top) || !frames.length || frames.some(on));
+      if (!usable && !callingTabs.has(target.tabId) && !runningTabs.has(target.tabId)) chrome.tabs.remove(target.tabId).catch(() => {});
+    }
+  }
+  // 页面的登录会话过期了（取令牌的接口说没登录），而且目标请求确定没发出去：会话编号在页面地址里，刷新旧页也换不掉，
+  // 新开一页再试一次。已有的标签页不刷新、不关闭、不导航（上面可能有用户没保存的内容）
+  if (!out.authFailed || !out.notSent) return out;
+  const inUse = (id) => callingTabs.has(id) || runningTabs.has(id);
+  // 这次刚开的页也没登录：不留着（关掉前没人在用才关）
+  if (created && opened && opened.url === url) {
+    freshFailed.set(ctx, { at: Date.now() });
+    if (keep && !inUse(target.tabId)) chrome.tabs.remove(target.tabId).catch(() => {});
+    return needLogin(out, '刚打开的页面也没登录');
+  }
+  if (!reuse || !keep || left() < 5000) return out;
+  switching.set(ctx, (switching.get(ctx) || 0) + 1);
+  return withLock('fresh:' + ctx, async () => {
+    // 排队时别的调用刚试过、新开一页也没登录：不再一页一页地开
+    const before = freshFailed.get(ctx);
+    if (before && before.at >= began) return before.error ? Object.assign(out, { retried: true, error: `${out.error}。${before.error}` }) : needLogin(out, '刚才新开一页也没登录');
+    // 别的调用已经换好了新页：先用它；它也过期了（隔了一夜）再新开
+    const known = freshTabs.get(ctx);
+    const tries = known && known.tabId !== target.tabId && known.findFrame === findFrame && (!given || given.url === known.url) && !runningTabs.has(known.tabId)
+      && await chrome.tabs.get(known.tabId).then(() => true, () => false) ? [known.tabId, 0] : [0];
+    for (const id of tries) {
+      if (left() < 5000) return out;
+      if (id && runningTabs.has(id)) continue; // 查完之后刚被回放占了
+      const tabId = id || (await chrome.tabs.create({ url, active: false })).id;
+      if (!id) retryTabs.add(tabId);
+      callBegin(tabId);
+      const state = {};
+      let good = false;
+      try {
+        const again = await attempt({ tabId, frameId: 0, findFrame, how: id ? 'kept' : 'new' }, true, state);
+        good = !!again.ok || (!again.authFailed && !again.notSent && !again.unknown);
+        if (id && again.authFailed && again.notSent) continue;
+        again.retried = '原来的页面登录会话过期了，换了一个新开的页面再发（原来的页面没动）';
+        if (!again.authFailed || !again.notSent) {
+          if (again.notSent && !again.ok) freshFailed.set(ctx, { at: Date.now(), error: again.error });
+          return again;
+        }
+        freshFailed.set(ctx, { at: Date.now() });
+        return needLogin(again, '新开一页也没登录');
+      } catch (e) {
+        // 已经交给页面去发了才出错：说不准发没发；还没交出去的，照第一次的结果报（没发出去）
+        if (state.sending) throw Object.assign(e, { unknown: true });
+        if (id) continue;
+        return Object.assign(out, { error: `${out.error}。新开一页重试也没成（${(e && e.message) || e}）` });
+      } finally {
+        if (!id) {
+          retryTabs.delete(tabId);
+          if (good) {
+            freshTabs.set(ctx, { tabId, findFrame, url });
+            await rememberTab('call:' + ctx, tabId, ctxUrl).catch(() => {}); // 记不下来不影响这次的结果
+            // 这次调用自己刚开的那页（登录也是过期的）：没有别的调用在用才关
+            if (created && !inUse(target.tabId)) chrome.tabs.remove(target.tabId).catch(() => {});
+          } else chrome.tabs.remove(tabId).catch(() => {});
+        }
+      }
+    }
+    return out;
+  }).finally(() => { const n = switching.get(ctx) - 1; if (n > 0) switching.set(ctx, n); else switching.delete(ctx); });
 }
 
 // ---------- 只让页面自己发这一个接口 ----------
@@ -2325,9 +2530,10 @@ async function triggerApi(item, b, a, args, opts) {
 
   let r;
   try {
-    // 桥接等 call 的结果最多 90 秒：页面加载、注入、收尾都要时间，留足余量，超时前自己先结束
+    // 桥接等 call 的结果最多 90 秒：页面加载、注入、收尾都要时间，留足余量，超时前自己先结束（runUi 先看 deadline，也要一起收紧）
+    const until = Math.min(opts.deadline || Infinity, Date.now() + 55000);
     r = await runUi(item, only, Object.assign({}, opts, { params: opts.params || {}, apiParams, fresh: plan.fresh, config: Object.assign({}, opts.config, { strictWait: true }),
-      dataCheck: false, waitCapture: fromKid ? matches : undefined, timeout: Math.max(10000, Math.min(55000, (opts.deadline || Date.now() + 55000) - Date.now())) }), null, null);
+      dataCheck: false, waitCapture: fromKid ? matches : undefined, timeout: Math.max(10000, until - Date.now()), deadline: until }), null, null);
   } catch (e) {
     // 说不准那一步做没做（提交类的可能已经生效）：不给能直接重跑的 next
     return Object.assign(out, { ok: false, unknown: true, error: `让页面自己发没有完成：${(e && e.message) || e}。结果未知，先查询确认，再决定要不要用 run_recording mode="ui" 重来` });
@@ -2395,6 +2601,7 @@ function packageOf(item) {
   const events = raw.map((e) => e.kind === 'request' ? PR_EXPORTER.exportRequest(e, s) : PR_EXPORTER.stripUpload(PR_EXPORTER.maskStepUrls(e, s.maskPasswords !== false)));
   const state = { ...item.state };
   state.startUrl = PR_EXPORTER.maskUrl(state.startUrl, s.maskPasswords !== false);
+  if (state.entry && typeof state.entry.from === 'string') state.entry = { ...state.entry, from: PR_EXPORTER.maskUrl(state.entry.from, s.maskPasswords !== false) };
   delete state.tabId;
   delete state.imported; // 编辑区自己记的，导出的录制包和备份里有没有导入标记看 item
   return {
@@ -2938,7 +3145,7 @@ async function restoreLibItem(c, raw, sourceExtension) {
 // ---------- 自动更新：写文件前先确认空闲，写完立刻重新加载（否则页面里注入的是新代码、后台还是旧代码）----------
 let updateUntil = 0;
 let activeOps = 0; // 进行中的回放、接口调用（包括还没占上标签页的准备阶段）
-const updateBusy = (c) => !!(activeOps || stopInFlight || c.state.recording || aiRunning || runningTabs.size || callingTabs.size || navigatingTabs.size);
+const updateBusy = (c) => !!(activeOps || stopInFlight || c.state.recording || aiRunning || runningTabs.size || callingTabs.size);
 function assertNotUpdating() {
   if (Date.now() < updateUntil) throw new Error('扩展正在更新，请几秒后重试');
 }
@@ -3044,7 +3251,9 @@ async function bridgeHandle(method, p) {
       const tag = { source: p.source === 'http' ? 'http' : 'ai', mode: method === 'call' ? 'api' : p.mode || 'ui', api: method === 'call' ? String(p.api || '') : '', params: method === 'call' ? p.args : p.params, t0: Date.now() };
       let result;
       try {
-        result = await trackOp(async () => (method === 'call' ? callApi(item, p.api, p.args, p) : runRecording(item, p)));
+        // 已经交给页面去发、说不准发没发的错误：按结果返回，不然传回桥接只剩一句话，调用方分不清
+        const sure = (e) => { if (e && e.unknown) return { ok: false, unknown: true, error: String(e.message || e) }; throw e; };
+        result = await trackOp(async () => (method === 'call' ? callApi(item, p.api, p.args, p).catch(sure) : runRecording(item, p)));
       } catch (e) { await reportRun(item, { ...tag, error: e }); throw e; }
       await reportRun(item, { ...tag, result });
       return result;

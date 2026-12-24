@@ -38,9 +38,17 @@ test('流程目录里的模块挂成工具：说明带流程名，调用经 extC
   assert.deepEqual(tools[1].inputSchema, { type: 'object', properties: {} });
   const r = await flows.call('demo_echo', { x: 'hi' }, { browser: '主 Chrome' });
   assert.deepEqual(r, { result: { got: { echo: 'hi' }, x: 'hi' }, log: ['开始'] });
+  const { deadline } = ext.calls[0].params; delete ext.calls[0].params.deadline;
+  assert.ok(deadline > Date.now() + 15 * 60000 && deadline <= Date.now() + 20 * 60000, '带上流程自己的截止时刻');
   assert.deepEqual(ext.calls[0], { method: 'call', params: { source: 'ai', recording: '脚本A', api: 'getX', args: { q: 'hi' } }, timeout: 90000, browser: '主 Chrome' });
   assert.equal(await flows.call('not_a_flow', {}), null);
   await assert.rejects(flows.call('demo_fail', {}), (e) => /第二步失败/.test(e.message) && /第一步做完/.test(e.message));
+});
+
+test('流程快到总时限时，单次调用也只等到流程的截止时间（流程停了，派出去还没发的请求不能再发）', async () => {
+  const dir = fresh(); put(dir, 'demo', echo);
+  const ext = fakeExt(), flows = createFlows({ dir, reserved: () => false, extCall: ext.extCall, log: () => {}, runTimeoutMs: 3000 });
+  await flows.call('demo_echo', { x: '1' }); assert.ok(ext.calls[0].timeout > 0 && ext.calls[0].timeout <= 3000, String(ext.calls[0].timeout));
 });
 
 test('几个流程同时调接口也一个个发', async () => {

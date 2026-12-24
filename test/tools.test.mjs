@@ -149,6 +149,8 @@ test('脚本库大：只列固定工具；search_apis 找到接口后用 call_ap
     // 结果少时直接带完整参数定义，关联输入参数的录制值换成真实值
     assert.match(r.apis[0].inputSchema.properties.keyword.description, /录制值: "a"（关联输入参数「关键词」/);
     const got = JSON.parse((await tool('call_api', { recording: r.apis[0].recording_id, api: r.apis[0].api, args: { page: '2' } })).text);
+    const left = got.got.deadline - Date.now(); delete got.got.deadline;
+    assert.ok(left > 60000 && left <= 88000, `截止时刻比桥接的 90 秒早一点：${left}`);
     assert.deepEqual(got.got, { source: 'ai', recording: 'rec3', api: 'GET /api/coupon/stats', args: { page: '2' } }, '带上来源，扩展上报时分得清是 AI 调的');
 
     // 分页、长度上限
@@ -165,7 +167,7 @@ test('脚本库大：只列固定工具；search_apis 找到接口后用 call_ap
 
     // 以前列出来过的工具名（客户端可能还留着）照旧能调
     const byName = JSON.parse((await tool('order_0__listOrder', { page: '3' })).text);
-    assert.deepEqual(byName.got, { source: 'ai', recording: 'rec0', api: 'GET /api/order/list', args: { page: '3' } });
+    assert.deepEqual(byName.got, { source: 'ai', recording: 'rec0', api: 'GET /api/order/list', args: { page: '3' }, deadline: byName.got.deadline });
   });
 });
 
@@ -215,6 +217,19 @@ test('一个接口的参数定义就超长：search_apis 仍是完整的 JSON，
     assert.equal(r.apis[0].params[0], 'keyword');
     assert.match(r.apis[0].params[r.apis[0].params.length - 1], /还有 \d+ 个/);
     assert.match(r.note, /get_recording/);
+  });
+});
+
+test('call_api：fromPage 写在 args 外面也生效；里外不一样、别的不认识的参数报错，不发请求', async () => {
+  await withBridge(library(2), [], async ({ tool }) => {
+    const call = (more) => tool('call_api', { recording: 'rec1', api: 'GET /api/refund/export', ...more });
+    const page = { 'header.key': 'memcacheKey', 'query.a': 'b' };
+    const lib = JSON.parse((await tool('search_apis', {})).text).apis[0], ok = (more) => tool('call_api', { recording: lib.recording_id, api: lib.api, ...more });
+    assert.deepEqual(JSON.parse((await ok({ args: { page: '2' }, fromPage: page })).text).got.args, { page: '2', fromPage: page });
+    assert.deepEqual(JSON.parse((await ok({ args: { fromPage: { 'query.a': 'b', 'header.key': 'memcacheKey' } }, fromPage: page })).text).got.args, { fromPage: page }, '一样的不管键的顺序');
+    assert.match((await call({ args: { fromPage: { 'header.key': 'cKey' } }, fromPage: page })).text, /不一样，没有调用/);
+    for (const bad of ['memcacheKey', null, ['a']]) assert.match((await call({ fromPage: bad })).text, /都要写成对象，没有调用/);
+    assert.match((await call({ query: { page: 1 }, headers: {} })).text, /没有参数 query、headers，没有调用.*args/);
   });
 });
 
